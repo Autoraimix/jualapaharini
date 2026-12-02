@@ -91,6 +91,31 @@ EXTRACT_JS = r"""
     return null;
   };
 
+  const isSlashedPriceEl = (el) => {
+    if (!el) return true;
+    if (el.closest('del, s, strike')) return true;
+    let cur = el;
+    for (let depth = 0; cur && depth < 5; depth++) {
+      const cls = String(cur.className || '').toLowerCase();
+      if (
+        cls.includes('deleted') ||
+        cls.includes('originalprice') ||
+        cls.includes('origin-price') ||
+        cls.includes('original-price') ||
+        cls.includes('pdp-price_type_deleted') ||
+        cls.includes('slash') ||
+        cls.includes('crossed') ||
+        cls.includes('line-through')
+      ) {
+        return true;
+      }
+      const st = window.getComputedStyle(cur);
+      if ((st.textDecorationLine || '').includes('line-through')) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
   let price = null;
   const priceSelectors = [
     { sel: '.nt0EaI .pyzxvq', bare: false },
@@ -101,12 +126,16 @@ EXTRACT_JS = r"""
     { sel: '.pdp-v2-product-price-content-salePrice', bare: true },
     { sel: '.pdp-v2-product-price-content-salePrice-amount', bare: true },
     { sel: '.pdp-mod-product-price-v2 [class*="salePrice"]', bare: true },
+    { sel: '.pdp-product-price .pdp-price_type_normal', bare: true },
+    { sel: '.pdp-price_type_normal', bare: true },
     { sel: '.pdp-price_color_orange', bare: true },
-    { sel: '.pdp-price', bare: true },
+    { sel: '.pdp-product-price .pdp-price:not(.pdp-price_type_deleted)', bare: true },
+    { sel: '.pdp-price:not(.pdp-price_type_deleted)', bare: true },
   ];
 
   for (const { sel, bare } of priceSelectors) {
     for (const el of document.querySelectorAll(sel)) {
+      if (!isVisible(el) || isSlashedPriceEl(el)) continue;
       const txt = cleanText(el.innerText || el.textContent);
       const val = parsePriceNumber(txt, bare);
       if (val !== null) {
@@ -122,12 +151,12 @@ EXTRACT_JS = r"""
     const candidates = [];
     for (const el of document.querySelectorAll('div, span, p, strong')) {
       if (el.children.length > 3) continue;
+      if (!isVisible(el) || isSlashedPriceEl(el)) continue;
       const txt = cleanText(el.innerText || '');
       if (!txt || txt.length > 48) continue;
       if (!/(?:RM|MYR|¥|￥)\s*\d/.test(txt)) continue;
       if (/\d+\s*x\s*(?:RM|MYR)/i.test(txt) || /installment/i.test(txt)) continue;
       const style = window.getComputedStyle(el);
-      if ((style.textDecorationLine || '').includes('line-through') || el.closest('del, s')) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0 || rect.top > 950) continue;
       const val = parsePriceNumber(txt);
@@ -143,9 +172,13 @@ EXTRACT_JS = r"""
   }
 
   if (price === null && ldProduct?.offers) {
-    const offer = Array.isArray(ldProduct.offers) ? ldProduct.offers[0] : ldProduct.offers;
-    const raw = Number(offer?.price ?? offer?.lowPrice);
-    if (Number.isFinite(raw) && raw > 0) price = Number(raw.toFixed(2));
+    const offerList = Array.isArray(ldProduct.offers) ? ldProduct.offers : [ldProduct.offers];
+    const offerPrices = offerList
+      .map((o) => Number(o?.lowPrice ?? o?.price))
+      .filter((n) => Number.isFinite(n) && n > 0 && n < 500000);
+    if (offerPrices.length > 0) {
+      price = Number(Math.min(...offerPrices).toFixed(2));
+    }
   }
 
   // Fallback for Lazada embedded tracking/module JSON when DOM price is delayed
@@ -301,32 +334,81 @@ EXTRACT_JS = r"""
     .replace(/\s*-\s*Shopee Malaysia.*$/i, '')
     .trim();
 
-  // 6. Gallery Images Extraction (section.C21rQm + susercontent / product media)
+  // 5b. Category / Breadcrumb Hint Extraction (for auto-selecting product category)
+  const categoryParts = [];
+  const pushCatPart = (raw) => {
+    const clean = cleanText(raw);
+    if (!clean || clean.length < 2 || clean.length > 80) return;
+    if (/^(?:home|all categories?|shopee|lazada|tiktok|pinduoduo)$/i.test(clean)) return;
+    if (title && clean.toLowerCase() === title.toLowerCase()) return;
+    if (!categoryParts.includes(clean)) categoryParts.push(clean);
+  };
+  if (ldProduct?.category) {
+    const rawCat = Array.isArray(ldProduct.category)
+      ? ldProduct.category.join(' > ')
+      : String(ldProduct.category || '');
+    for (const seg of rawCat.split(/[>/|]/)) pushCatPart(seg);
+  }
+  const breadcrumbSelectors = [
+    '#J_breadcrumb li',
+    '.breadcrumb_item',
+    '.breadcrumb a',
+    '[class*="breadcrumb"] a',
+    'nav[aria-label*="breadcrumb" i] a',
+  ];
+  for (const sel of breadcrumbSelectors) {
+    for (const el of document.querySelectorAll(sel)) {
+      pushCatPart(el.innerText || el.textContent);
+    }
+  }
+  const categoryHint = categoryParts.slice(0, 6).join(' > ');
+
+  // 6. Gallery Images Extraction (Shopee section.C21rQm + Lazada v1 & v2 + full-res normalization)
   const normalizeImageUrl = (rawUrl) => {
     if (!rawUrl || typeof rawUrl !== 'string') return '';
     let u = rawUrl.trim();
     if (u.startsWith('//')) u = 'https:' + u;
     if (!/^https?:\/\//i.test(u)) return '';
+    if (/^data:/i.test(u)) return '';
     const lower = u.toLowerCase();
     if (
       lower.includes('deo.shopeemobile.com') ||
       lower.includes('.svg') ||
       lower.includes('badge') ||
       lower.includes('icon') ||
-      lower.includes('/tps/')
+      lower.includes('/tps/') ||
+      lower.includes('spacer') ||
+      lower.includes('placeholder')
     ) {
       return '';
     }
     if (lower.includes('susercontent.com/file/')) {
-      // Convert resize/thumbnail URLs to full high-res image URL
+      // Convert Shopee resize/thumbnail URLs to full original high-res image URL
       u = u.replace(/@resize_w\d+_nl(?:\.webp)?$/i, '');
       u = u.replace(/_tn$/i, '');
-    } else if (lower.includes('lazcdn.com/g/p/')) {
-      // Convert Lazada _720x720q80.jpg_.webp / _80x80q80.jpg_.webp thumbnails to full original photo
-      u = u.replace(/_\d+x\d+q\d+\.(?:jpg|jpeg|png)(?:_\.webp)?$/i, '');
+    } else if (
+      lower.includes('lazcdn.com/') ||
+      lower.includes('slatic.net/') ||
+      lower.includes('alicdn.com/')
+    ) {
+      // Strip Lazada / Alibaba thumbnail size suffixes (_80x80q80.jpg_.webp, _720x720q80.jpg_.webp, _120x120.png_.webp, etc.)
+      u = u.replace(
+        /(?:_\d+x\d+(?:q\d+)?\.(?:jpg|jpeg|png|webp)(?:_\.webp)?|_\d+x\d+q\d+\.webp)$/i,
+        ''
+      );
+      // Also strip Alibaba _Q90.jpg / _.webp style suffixes when paired with dimensions
+      u = u.replace(/\.(jpg|jpeg|png)_\.webp$/i, '.$1');
     }
     return u;
   };
+
+  const getImgSrc = (el) =>
+    el?.getAttribute('src') ||
+    el?.getAttribute('data-src') ||
+    el?.getAttribute('data-ks-lazyload') ||
+    el?.getAttribute('data-lazy-src') ||
+    el?.currentSrc ||
+    '';
 
   const primaryImages = [];
   const secondaryImages = [];
@@ -340,38 +422,61 @@ EXTRACT_JS = r"""
     else primaryImages.push(norm);
   };
 
-  // Hero main image inside section.C21rQm (.e3bgiU / .VmNEQ6 img)
+  // Hero main image inside Shopee section.C21rQm (.e3bgiU / .VmNEQ6 img)
   for (const el of document.querySelectorAll('section.C21rQm .VmNEQ6 img, section.C21rQm img.e3bgiU')) {
-    pushImg(el.getAttribute('src') || el.currentSrc || '', false);
+    pushImg(getImgSrc(el), false);
   }
 
-  // Gallery thumbnails inside section.C21rQm (.qIctnQ)
+  // Gallery thumbnails inside Shopee section.C21rQm (.qIctnQ)
   for (const thumb of document.querySelectorAll('section.C21rQm .qIctnQ')) {
     const hasVideoOverlay = Boolean(thumb.querySelector('.emXGWZ, img[alt*="video"]'));
     const imgEl = thumb.querySelector('picture img, img.P39yUt, img');
-    const src = imgEl?.getAttribute('src') || imgEl?.currentSrc || '';
+    const src = getImgSrc(imgEl);
     if (src) {
       // Put video cover thumbnails after actual product photos so hero image is clean
       pushImg(src, hasVideoOverlay || /_cover(?:@|$)/i.test(src));
     }
   }
 
-  // Lazada v2 PDP gallery (.gallery-preview-panel-v2__image + .item-gallery-v2__thumbnail-image)
+  // Lazada v1 & v2 PDP gallery (hero preview + all slick carousel thumbnails)
   for (const el of document.querySelectorAll(
-    '.gallery-preview-panel-v2__image, #module_item_gallery_1 .gallery-preview-panel-v2 img'
+    '.gallery-preview-panel-v2__image, #module_item_gallery_1 .gallery-preview-panel-v2 img, .gallery-preview-panel__image, #module_item_gallery_1 .gallery-preview-panel img'
   )) {
-    pushImg(el.getAttribute('src') || el.currentSrc || '', false);
+    pushImg(getImgSrc(el), false);
   }
   for (const el of document.querySelectorAll(
-    '.item-gallery-v2__thumbnail-image, #module_item_gallery_1 .item-gallery-v2__thumbnail img'
+    '.item-gallery-v2__thumbnail-image, #module_item_gallery_1 .item-gallery-v2__thumbnail img, .item-gallery__thumbnail-image, .item-gallery__image-wrapper img, #module_item_gallery_1 .next-slick-slide img, #module_item_gallery_1 .item-gallery__thumbnail img'
   )) {
-    pushImg(el.getAttribute('src') || el.currentSrc || '', false);
+    const thumbWrap = el.closest('.next-slick-slide, .item-gallery__thumbnail, .item-gallery-v2__thumbnail');
+    const isVideoThumb = Boolean(thumbWrap?.querySelector('[class*="video"], .lazada-ic-Video'));
+    pushImg(getImgSrc(el), isVideoThumb);
+  }
+
+  // Lazada embedded JSON / JSON-LD gallery fallback to capture slides not yet mounted in DOM
+  if (hrefLower.includes('lazada.')) {
+    if (ldProduct?.image) {
+      const ldImgs = Array.isArray(ldProduct.image) ? ldProduct.image : [ldProduct.image];
+      for (const u of ldImgs) pushImg(String(u || ''), false);
+    }
+    for (const s of document.querySelectorAll('script:not([src])')) {
+      const st = s.textContent || '';
+      if (!st.includes('lazcdn.com/') && !st.includes('slatic.net/')) continue;
+      if (!/gallery|galleries|media|module_item_gallery/i.test(st)) continue;
+      const galleryMatches = st.matchAll(
+        /(?:https?:)?\/\/(?:[a-z0-9-]+\.)*(?:lazcdn\.com|slatic\.net)\/(?:g\/p|g\/ff|p)\/[A-Za-z0-9_./-]+\.(?:jpg|jpeg|png|webp)(?:_[0-9x]+q?\d*\.(?:jpg|jpeg|png|webp)(?:_\.webp)?)?/gi
+      );
+      for (const m of galleryMatches) {
+        pushImg(m[0], false);
+        if (primaryImages.length >= 12) break;
+      }
+      if (primaryImages.length >= 12) break;
+    }
   }
 
   // Fallback for generic Shopee or TikTok/Lazada/Pinduoduo pages
   if (primaryImages.length === 0 && secondaryImages.length === 0) {
     for (const el of document.querySelectorAll('img')) {
-      const src = el.getAttribute('src') || el.currentSrc || '';
+      const src = getImgSrc(el);
       if (!src) continue;
       if (src.includes('susercontent.com/file/')) {
         const isCover = /_cover(?:@|$)/i.test(src);
@@ -385,7 +490,7 @@ EXTRACT_JS = r"""
     }
   }
 
-  const images = [...primaryImages, ...secondaryImages].slice(0, 8);
+  const images = [...primaryImages, ...secondaryImages].slice(0, 12);
 
   const blockedByGate =
     price === null &&
@@ -394,12 +499,14 @@ EXTRACT_JS = r"""
   return {
     finalUrl: window.location.href,
     title,
+    categoryHint,
     price,
     soldCount,
     soldRaw,
     rating,
     images,
     blockedByGate,
+    isGateUrl: isLoginUrl,
   };
 }
 """
@@ -421,11 +528,12 @@ def emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=True), flush=True)
 
 
-def download_images_via_context(context, image_urls, uploads_dir: Path, limit: int = 6):
+def download_images_via_context(context, image_urls, uploads_dir: Path, limit: int = 12):
     if not uploads_dir:
         return list(image_urls[:limit])
     uploads_dir.mkdir(parents=True, exist_ok=True)
     saved_paths = []
+    deadline = time.time() + 18.0
     for raw_url in image_urls[:limit]:
         try:
             digest = hashlib.sha1(raw_url.encode("utf-8")).hexdigest()[:12]
@@ -433,7 +541,10 @@ def download_images_via_context(context, image_urls, uploads_dir: Path, limit: i
             if existing:
                 saved_paths.append(f"/uploads/{existing[0].name}")
                 continue
-            resp = context.request.get(raw_url, timeout=15000)
+            if time.time() >= deadline:
+                saved_paths.append(raw_url)
+                continue
+            resp = context.request.get(raw_url, timeout=5000)
             if resp.ok:
                 ctype = (resp.headers.get("content-type") or "").lower()
                 ext = ".webp" if "webp" in ctype else ".png" if "png" in ctype else ".jpg"
@@ -478,9 +589,9 @@ def extract_from_page(page, context, uploads_dir: Path | None):
         return data
     raw_images = data.get("images") or []
     if uploads_dir and raw_images:
-        data["localImages"] = download_images_via_context(context, raw_images, uploads_dir, limit=6)
+        data["localImages"] = download_images_via_context(context, raw_images, uploads_dir, limit=12)
     else:
-        data["localImages"] = raw_images[:6]
+        data["localImages"] = raw_images[:12]
     return data
 
 
@@ -501,21 +612,28 @@ def run_test_html(html_path: str):
         print(json.dumps(result, ensure_ascii=True))
 
 
-def format_gate_reason(headless: bool, final_url: str) -> str:
+def format_gate_reason(headless: bool, final_url: str, single_item: bool = False) -> str:
     short_dest = (final_url or "")[:90]
     if headless:
         return (
             f"Headless Chrome ran invisibly in the background and storefront requested login/verification ({short_dest}). "
             "Uncheck 'Run in Headless Chrome', click 'Open Real Chrome' to sign in visibly, then try again."
         )
+    next_action = "click Chrome Sync again" if single_item else "click Resume Remaining"
     return (
         f"Shopee/storefront showed a login or verification check in the Real Chrome window ({short_dest}). "
-        "Complete the check or sign in inside that Real Chrome tab, then click Resume Remaining."
+        f"Complete the check or sign in inside that Real Chrome tab, then {next_action}."
     )
 
 
 def process_url_queue(
-    page, context, urls, delay_seconds: float, uploads_dir: Path | None, headless: bool = False
+    page,
+    context,
+    urls,
+    delay_seconds: float,
+    uploads_dir: Path | None,
+    headless: bool = False,
+    wait_user_seconds: float = 180.0,
 ):
     for idx, url in enumerate(urls):
         emit(
@@ -534,10 +652,10 @@ def process_url_queue(
                 except Exception:
                     pass
 
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            page.goto(url, wait_until="domcontentloaded", timeout=25000)
 
             # Wait across client-side shortlink / affiliate redirects (Shopee, Lazada, TikTok)
-            hop_deadline = time.time() + 12.0
+            hop_deadline = time.time() + 10.0
             while time.time() < hop_deadline:
                 cur = (page.url or "").lower()
                 if (
@@ -548,31 +666,34 @@ def process_url_queue(
                     and "universal-link" not in cur
                 ):
                     break
-                time.sleep(0.4)
+                time.sleep(0.25)
 
             try:
-                page.wait_for_load_state("domcontentloaded", timeout=12000)
+                page.wait_for_load_state("domcontentloaded", timeout=8000)
             except Exception:
                 pass
-            time.sleep(1.2)
+            time.sleep(0.3)
 
-            # Wait naturally for SPA price or sold text to render (up to ~30s), surviving extra redirects
+            # Wait naturally for SPA price or sold text to render (up to ~18s), surviving extra redirects
             start_wait = time.time()
-            deadline = start_wait + 30.0
+            deadline = start_wait + 18.0
             snapshot = None
             while time.time() < deadline:
                 snapshot = safe_evaluate(page, EXTRACT_JS)
                 if snapshot.get("price") is not None and (
-                    snapshot.get("images") or snapshot.get("soldCount") is not None
+                    len(snapshot.get("images") or []) >= 4
+                    or ((snapshot.get("images") or snapshot.get("soldCount") is not None) and (time.time() - start_wait) >= 2.2)
                 ):
                     break
-                # Give SPA hydration at least 3.0s before treating a banner/login check as final
-                if snapshot.get("blockedByGate") and (time.time() - start_wait) >= 3.0:
+                # Fail fast if URL explicitly redirected to /verify/ or /buyer/login
+                gate_grace = 1.2 if snapshot.get("isGateUrl") else 2.5
+                if snapshot.get("blockedByGate") and (time.time() - start_wait) >= gate_grace:
                     break
-                time.sleep(0.7)
+                time.sleep(0.35)
 
-            # In visible Chrome mode, give the user up to 3 minutes directly in Chrome to complete login/verification
-            if snapshot and snapshot.get("blockedByGate") and not headless:
+            # In visible bulk Chrome mode, give the user up to wait_user_seconds directly in Chrome;
+            # in single-item extract-one mode (wait_user_seconds == 0), fail fast and bring Chrome to focus.
+            if snapshot and snapshot.get("blockedByGate") and not headless and wait_user_seconds > 0:
                 try:
                     page.bring_to_front()
                 except Exception:
@@ -589,7 +710,7 @@ def process_url_queue(
                         ),
                     }
                 )
-                wait_user_deadline = time.time() + 180.0
+                wait_user_deadline = time.time() + wait_user_seconds
                 while time.time() < wait_user_deadline:
                     time.sleep(1.2)
                     try:
@@ -600,13 +721,13 @@ def process_url_queue(
                     still_gated_url = bool(re.search(r"/buyer/login|/verify/|captcha|challenge", cur_lower))
                     if not snapshot.get("blockedByGate") and not still_gated_url:
                         # Give newly unlocked product page a moment to render price/gallery
-                        time.sleep(2.0)
-                        hyd_end = time.time() + 15.0
+                        time.sleep(1.5)
+                        hyd_end = time.time() + 12.0
                         while time.time() < hyd_end:
                             snapshot = safe_evaluate(page, EXTRACT_JS)
                             if snapshot.get("price") is not None:
                                 break
-                            time.sleep(0.7)
+                            time.sleep(0.5)
                         break
 
             if snapshot and snapshot.get("blockedByGate"):
@@ -621,20 +742,40 @@ def process_url_queue(
                         "index": idx,
                         "total": len(urls),
                         "url": url,
-                        "reason": format_gate_reason(headless, snapshot.get("finalUrl") or page.url),
+                        "reason": format_gate_reason(
+                            headless,
+                            snapshot.get("finalUrl") or page.url,
+                            single_item=(wait_user_seconds <= 0),
+                        ),
                     }
                 )
                 sys.exit(2)
 
-            # Smooth human-like scroll so lazy gallery images & ratings render cleanly
-            safe_evaluate(page, "() => window.scrollBy({ top: 240, behavior: 'smooth' })")
-            time.sleep(0.45)
-            safe_evaluate(page, "() => window.scrollBy({ top: 240, behavior: 'smooth' })")
-            time.sleep(0.45)
-            safe_evaluate(page, "() => window.scrollTo({ top: 0, behavior: 'smooth' })")
-            time.sleep(0.4)
-
-            extracted = extract_from_page(page, context, uploads_dir)
+            # Only scroll & re-scan DOM when ratings or gallery images still need lazy-load hydration
+            needs_scroll = (
+                not snapshot
+                or not snapshot.get("title")
+                or snapshot.get("price") is None
+                or snapshot.get("rating") is None
+                or (uploads_dir is not None and len(snapshot.get("images") or []) < 4)
+            )
+            if needs_scroll:
+                safe_evaluate(page, "() => window.scrollBy({ top: 240, behavior: 'smooth' })")
+                time.sleep(0.35)
+                safe_evaluate(page, "() => window.scrollBy({ top: 240, behavior: 'smooth' })")
+                time.sleep(0.35)
+                safe_evaluate(page, "() => window.scrollTo({ top: 0, behavior: 'smooth' })")
+                time.sleep(0.25)
+                extracted = extract_from_page(page, context, uploads_dir)
+            else:
+                extracted = dict(snapshot)
+                raw_images = extracted.get("images") or []
+                if uploads_dir and raw_images:
+                    extracted["localImages"] = download_images_via_context(
+                        context, raw_images, uploads_dir, limit=12
+                    )
+                else:
+                    extracted["localImages"] = raw_images[:12]
             if extracted.get("blockedByGate"):
                 if not headless:
                     try:
@@ -647,7 +788,11 @@ def process_url_queue(
                         "index": idx,
                         "total": len(urls),
                         "url": url,
-                        "reason": format_gate_reason(headless, extracted.get("finalUrl") or page.url),
+                        "reason": format_gate_reason(
+                            headless,
+                            extracted.get("finalUrl") or page.url,
+                            single_item=(wait_user_seconds <= 0),
+                        ),
                     }
                 )
                 sys.exit(2)
@@ -691,6 +836,7 @@ def run_cdp_batch(cdp_url: str, input_json_path: str):
     uploads_dir = Path(cfg["uploadsDir"]) if cfg.get("uploadsDir") else None
     headless = bool(cfg.get("headless", False))
     close_on_complete = bool(cfg.get("closeOnComplete", True))
+    wait_user_seconds = float(cfg.get("waitUserSeconds", 180.0))
     skip_images = bool(cfg.get("skipImages", False))
     if skip_images:
         uploads_dir = None
@@ -726,7 +872,15 @@ def run_cdp_batch(cdp_url: str, input_json_path: str):
                 sys.exit(1)
             try:
                 page = context.pages[0] if context.pages else context.new_page()
-                process_url_queue(page, context, urls, delay_seconds, uploads_dir, headless=True)
+                process_url_queue(
+                    page,
+                    context,
+                    urls,
+                    delay_seconds,
+                    uploads_dir,
+                    headless=True,
+                    wait_user_seconds=wait_user_seconds,
+                )
             finally:
                 context.close()
             return
@@ -746,24 +900,36 @@ def run_cdp_batch(cdp_url: str, input_json_path: str):
             emit({"event": "error", "error": "No open browser context found in Chrome."})
             sys.exit(1)
 
-        # Reuse the single existing non-localhost tab in the Real Chrome window so all links run
-        # sequentially in 1 tab without spawning duplicate tabs
+        # Always open a fresh New Tab inside the currently open Chrome window (or reuse an empty about:blank / newtab tab)
+        # so existing tabs stay untouched and we extract cleanly from the newly opened tab.
         context = browser.contexts[0]
-        sync_tabs = []
-        for pg in context.pages:
-            u = (pg.url or "").lower()
-            if (
-                u.startswith(("http://", "https://", "about:blank"))
-                and "localhost" not in u
-                and "127.0.0.1" not in u
-            ):
-                sync_tabs.append(pg)
-        page = sync_tabs[0] if sync_tabs else context.new_page()
+        blank_tabs = [
+            pg
+            for pg in context.pages
+            if (pg.url or "").lower() in ("about:blank", "chrome://newtab/", "chrome://new-tab-page/")
+        ]
+        page = blank_tabs[0] if blank_tabs else context.new_page()
+        try:
+            cdp_win = context.new_cdp_session(page)
+            win_info = cdp_win.send("Browser.getWindowForTarget")
+            win_id = win_info.get("windowId")
+            if win_id and win_info.get("bounds", {}).get("windowState") == "minimized":
+                cdp_win.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
+        except Exception:
+            pass
         try:
             page.bring_to_front()
         except Exception:
             pass
-        process_url_queue(page, context, urls, delay_seconds, uploads_dir, headless=False)
+        process_url_queue(
+            page,
+            context,
+            urls,
+            delay_seconds,
+            uploads_dir,
+            headless=False,
+            wait_user_seconds=wait_user_seconds,
+        )
 
         if close_on_complete:
             has_local_admin_tab = any(

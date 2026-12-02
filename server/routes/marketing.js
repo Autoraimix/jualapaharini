@@ -28,6 +28,17 @@ import {
   buildAuthorizationUrl,
   completeOAuthConnection,
 } from '../ai/threadsOAuth.js';
+import {
+  buildSahabahAgentPrompts,
+  extractProductStoreLinks,
+  finalizeSahabahThreadPosts,
+  generateSahabahStoryViaOpenRouter,
+  generateTailoredImagePrompts,
+  getCoveredSahabahList,
+  parseRawStoryOutput,
+  pickRandomPromoPlacement,
+  resolveDefaultThreadsAccount,
+} from '../ai/sahabahStory.js';
 
 const THREADS_CHAR_LIMIT = 500;
 const MAX_REGEN_ATTEMPTS = 3;
@@ -351,26 +362,86 @@ function buildPostText(p, includeHashtags = true) {
   return `${p.content}${ctaStr}${hashtagStr}`.slice(0, 500);
 }
 
-async function createContainer(body, accessToken) {
-  const res = await fetch('https://graph.threads.net/v1.0/me/threads', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...body, access_token: accessToken }),
-  });
-  if (!res.ok) throw new Error(`Container failed: ${res.status} — ${await res.text()}`);
-  const { id } = await res.json();
-  return id;
+function isTransientMediaNotReadyError(status, errText) {
+  const msg = String(errText || '');
+  return (
+    status >= 500 ||
+    msg.includes('4279009') ||
+    /"code"\s*:\s*24\b/.test(msg) ||
+    /does not exist|tidak boleh ditemui|Media Tidak Ditemui|not finished|IN_PROGRESS/i.test(msg)
+  );
 }
 
-async function publishContainer(containerId, accessToken) {
-  const res = await fetch('https://graph.threads.net/v1.0/me/threads_publish', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ creation_id: containerId, access_token: accessToken }),
-  });
-  if (!res.ok) throw new Error(`Publish failed: ${res.status} — ${await res.text()}`);
-  const { id } = await res.json();
-  return id;
+async function createContainer(body, accessToken, retries = 4) {
+  let lastErrText = '';
+  let lastStatus = 500;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    const res = await fetch('https://graph.threads.net/v1.0/me/threads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, access_token: accessToken }),
+    });
+    if (res.ok) {
+      const { id } = await res.json();
+      return id;
+    }
+    lastStatus = res.status;
+    lastErrText = await res.text();
+    if (!isTransientMediaNotReadyError(lastStatus, lastErrText) || attempt === retries - 1) {
+      throw new Error(`Container failed: ${lastStatus} — ${lastErrText}`);
+    }
+    await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+  }
+  throw new Error(`Container failed: ${lastStatus} — ${lastErrText}`);
+}
+
+async function waitForContainerReady(containerId, accessToken, maxChecks = 6) {
+  // Meta Threads Graph API needs a short propagation/processing gap before /threads_publish
+  await new Promise((r) => setTimeout(r, 1800));
+  for (let i = 0; i < maxChecks; i++) {
+    try {
+      const res = await fetch(
+        `https://graph.threads.net/v1.0/${encodeURIComponent(containerId)}?fields=id,status,error_message&access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (res.ok) {
+        const info = await res.json();
+        const st = String(info?.status || '').toUpperCase();
+        if (st === 'FINISHED' || st === 'PUBLISHED') return;
+        if (st === 'ERROR' || st === 'EXPIRED') {
+          throw new Error(
+            `Container ${containerId} failed (${st}): ${info?.error_message || 'Unknown container error'}`
+          );
+        }
+      }
+    } catch (err) {
+      if (/Container .* failed/i.test(err?.message || '')) throw err;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+
+async function publishContainer(containerId, accessToken, retries = 5) {
+  await waitForContainerReady(containerId, accessToken);
+  let lastErrText = '';
+  let lastStatus = 500;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    const res = await fetch('https://graph.threads.net/v1.0/me/threads_publish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ creation_id: containerId, access_token: accessToken }),
+    });
+    if (res.ok) {
+      const { id } = await res.json();
+      return id;
+    }
+    lastStatus = res.status;
+    lastErrText = await res.text();
+    if (!isTransientMediaNotReadyError(lastStatus, lastErrText) || attempt === retries - 1) {
+      throw new Error(`Publish failed: ${lastStatus} — ${lastErrText}`);
+    }
+    await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+  }
+  throw new Error(`Publish failed: ${lastStatus} — ${lastErrText}`);
 }
 
 async function publishToThreads(postsArr, accessToken, media = [], includeHashtags = true) {
@@ -1850,6 +1921,620 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
     } catch (err) {
       res.status(500).json({ error: err?.message });
     }
+  });
+
+  // ── HAYATUS SAHABAH MULTI-THREAD STORYTELLER + 15-45s ANTI-BAN DRIP QUEUE ───
+
+  let cachedEnvThreadsProfile = { token: '', username: '', checkedAt: 0 };
+
+  async function resolveEnvThreadsUsername(token) {
+    if (!token) return '';
+    const now = Date.now();
+    if (
+      cachedEnvThreadsProfile.token === token &&
+      now - cachedEnvThreadsProfile.checkedAt < 10 * 60_000
+    ) {
+      return cachedEnvThreadsProfile.username;
+    }
+    try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 2500);
+      try {
+        const resp = await fetch(
+          `https://graph.threads.net/v1.0/me?fields=id,username&access_token=${encodeURIComponent(token)}`,
+          { signal: controller.signal }
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          const uname = String(data?.username || '').trim();
+          cachedEnvThreadsProfile = { token, username: uname, checkedAt: now };
+          return uname;
+        }
+      } finally {
+        clearTimeout(t);
+      }
+    } catch {
+      // Ignore network timeout and fall back to env label
+    }
+    cachedEnvThreadsProfile = { token, username: '', checkedAt: now };
+    return '';
+  }
+
+  let sahabahDripJob = {
+    running: false,
+    cancelRequested: false,
+    status: 'idle', // idle | running | completed | stopped | failed
+    draftId: null,
+    topic: '',
+    accountUsername: '',
+    current: 0,
+    total: 0,
+    nextDelaySec: 0,
+    nextPublishAt: null,
+    publishedIds: [],
+    error: '',
+    startedAt: null,
+    finishedAt: null,
+  };
+  let sahabahDripWakeup = null;
+
+  function resolveStoryInputs(body = {}) {
+    const {
+      personaName = 'Aku (Default Storyteller)',
+      productId = '',
+      promoPlacement = 'random',
+      targetThreads = 14,
+    } = body;
+
+    let product = null;
+    if (productId && productId !== 'none' && productId !== 'auto') {
+      const targetId = Number(productId);
+      if (Number.isFinite(targetId)) {
+        const row = db.prepare('SELECT * FROM products WHERE id = ?').get(targetId);
+        if (row && extractProductStoreLinks(row).length > 0) {
+          product = row;
+        }
+      }
+    }
+
+    const customRow = db
+      .prepare("SELECT prompt FROM custom_personas WHERE name = ? AND is_enabled = 'true'")
+      .get(personaName);
+
+    const chosenPlacement = pickRandomPromoPlacement(promoPlacement);
+    const coveredSahabah = getCoveredSahabahList(60);
+
+    return {
+      personaName,
+      customPersonaPrompt: customRow?.prompt || '',
+      product,
+      promoPlacement: chosenPlacement,
+      coveredSahabah,
+      targetThreads: Math.min(20, Math.max(10, Number(targetThreads) || 14)),
+    };
+  }
+
+  function saveSahabahDraftAndHistory({
+    sahabahName,
+    storyTitle,
+    referencesText,
+    posts,
+    personaName,
+    product,
+    promoPlacement,
+    engineUsed,
+  }) {
+    const now = new Date().toISOString();
+    const topicLabel = storyTitle || `Kisah Sahabat: ${sahabahName || 'Hayatus Sahabah'}`;
+    const info = db
+      .prepare(
+        `INSERT INTO threads_posts (topic, posts, personas, post_type, status, is_draft, created_at, updated_at)
+         VALUES (?, ?, ?, 'thread', 'draft', 'true', ?, ?)`
+      )
+      .run(topicLabel, JSON.stringify(posts), personaName, now, now);
+    const draftId = Number(info.lastInsertRowid);
+
+    db.prepare(
+      `INSERT INTO sahabah_story_history
+        (sahabah_name, story_title, references_text, promo_placement, product_id, thread_count, engine_used, draft_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`
+    ).run(
+      sahabahName || topicLabel,
+      topicLabel,
+      referencesText || '',
+      promoPlacement,
+      product?.id ?? null,
+      posts.length,
+      engineUsed,
+      draftId,
+      now
+    );
+
+    const draftRow = db.prepare('SELECT * FROM threads_posts WHERE id = ?').get(draftId);
+    return {
+      draft: formatPost(draftRow),
+      storyMeta: {
+        sahabahName: sahabahName || topicLabel,
+        storyTitle: topicLabel,
+        referencesText,
+        promoPlacement,
+        productId: product?.id ?? null,
+        productTitle: product?.title ?? null,
+        storeLinks: extractProductStoreLinks(product),
+        engineUsed,
+      },
+    };
+  }
+
+  router.get('/threads/sahabah/context', requireAdmin, async (_req, res) => {
+    const defaultAccount = resolveDefaultThreadsAccount();
+    const envToken = getThreadsToken();
+    const envUsername = !defaultAccount && envToken ? await resolveEnvThreadsUsername(envToken) : '';
+
+    // Collect promotion history per product from Sahabah story campaigns & published Threads posts
+    const sahabahPromoRows = db
+      .prepare(
+        `SELECT s.product_id, s.story_title, s.sahabah_name, s.status, s.created_at
+         FROM sahabah_story_history s
+         LEFT JOIN threads_posts p ON s.draft_id = p.id
+         WHERE s.product_id IS NOT NULL
+           AND (s.status = 'published' OR p.id IS NOT NULL)
+         ORDER BY s.id DESC`
+      )
+      .all();
+
+    const promoMap = new Map();
+    for (const row of sahabahPromoRows) {
+      const pid = Number(row.product_id);
+      if (!promoMap.has(pid)) {
+        promoMap.set(pid, {
+          count: 0,
+          lastPromotedAt: row.created_at || null,
+          lastPromotedStory: row.story_title || row.sahabah_name || null,
+        });
+      }
+      promoMap.get(pid).count += 1;
+    }
+
+    const publishedPosts = db
+      .prepare(
+        `SELECT topic, posts, published_at, created_at
+         FROM threads_posts
+         WHERE is_draft = 'false' AND status = 'success'
+         ORDER BY id DESC LIMIT 200`
+      )
+      .all();
+
+    const products = db
+      .prepare('SELECT * FROM products ORDER BY id DESC')
+      .all()
+      .map((p) => {
+        const storeLinks = extractProductStoreLinks(p);
+        if (storeLinks.length === 0) return null;
+
+        const stats = promoMap.get(Number(p.id)) || {
+          count: 0,
+          lastPromotedAt: null,
+          lastPromotedStory: null,
+        };
+
+        // Also detect regular promo posts containing any store link URL for this product
+        for (const post of publishedPosts) {
+          const textBlob = String(post.posts || '');
+          const matched = storeLinks.some((lnk) => lnk.url && textBlob.includes(lnk.url));
+          if (matched) {
+            stats.count += 1;
+            const postTime = post.published_at || post.created_at || null;
+            if (postTime && (!stats.lastPromotedAt || postTime > stats.lastPromotedAt)) {
+              stats.lastPromotedAt = postTime;
+              stats.lastPromotedStory = post.topic || 'Threads Post';
+            }
+          }
+        }
+
+        return {
+          id: p.id,
+          code: p.code,
+          title: p.title,
+          categorySlug: p.category_slug || '',
+          tags: p.tags || '',
+          storeLinks,
+          hasBeenPromoted: stats.count > 0,
+          promotedCount: stats.count,
+          lastPromotedAt: stats.lastPromotedAt,
+          lastPromotedStory: stats.lastPromotedStory,
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => {
+        const na = Number.parseInt(String(a.code || '').replace(/[^0-9]/g, ''), 10);
+        const nb = Number.parseInt(String(b.code || '').replace(/[^0-9]/g, ''), 10);
+        if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+        return String(a.code || '').localeCompare(String(b.code || '')) || Number(a.id) - Number(b.id);
+      });
+
+    const historyRows = getCoveredSahabahList(30);
+
+    res.json({
+      defaultAccount: defaultAccount
+        ? {
+            id: defaultAccount.id,
+            username: defaultAccount.username,
+            hasToken: Boolean(defaultAccount.api_key || envToken),
+            isEnvToken: !defaultAccount.api_key && Boolean(envToken),
+          }
+        : envToken
+          ? {
+              id: null,
+              username: envUsername || '.env THREADS_API_KEY',
+              hasToken: true,
+              isEnvToken: !envUsername,
+            }
+          : null,
+      products,
+      history: historyRows,
+    });
+  });
+
+  router.post('/threads/sahabah/prompts', requireAdmin, (req, res) => {
+    const resolved = resolveStoryInputs(req.body || {});
+    const built = buildSahabahAgentPrompts(resolved);
+    res.json({
+      ...built,
+      personaName: resolved.personaName,
+      productId: resolved.product?.id ?? null,
+      productTitle: resolved.product?.title ?? null,
+      geminiUrl: 'https://gemini.google.com/u/1/app?pageId=none&pli=1',
+    });
+  });
+
+  router.post('/threads/sahabah/draft', requireAdmin, (req, res) => {
+    try {
+      const {
+        rawOutput = '',
+        posts: rawPosts = null,
+        sahabahName = '',
+        storyTitle = '',
+        referencesText = '',
+        personaName = 'Aku (Default Storyteller)',
+        productId = null,
+        promoPlacement = 'end',
+        engineUsed = 'gemini-extension',
+      } = req.body || {};
+
+      const parsed = rawOutput
+        ? parseRawStoryOutput(rawOutput)
+        : {
+            sahabahName,
+            storyTitle,
+            referencesText,
+            posts: Array.isArray(rawPosts) ? rawPosts : [],
+          };
+
+      if (!parsed.posts || parsed.posts.length < 2) {
+        return res.status(400).json({
+          error: 'Could not extract multi-thread posts from Gemini output. Please try again.',
+        });
+      }
+
+      const product =
+        productId && productId !== 'none'
+          ? db.prepare('SELECT * FROM products WHERE id = ?').get(Number(productId))
+          : null;
+
+      const finalPosts = finalizeSahabahThreadPosts({
+        posts: parsed.posts,
+        product,
+        promoPlacement: pickRandomPromoPlacement(promoPlacement),
+        referencesText: parsed.referencesText || referencesText,
+      });
+
+      const saved = saveSahabahDraftAndHistory({
+        sahabahName: parsed.sahabahName || sahabahName || `Kisah Sahabat (${new Date().toLocaleDateString('en-CA')})`,
+        storyTitle: parsed.storyTitle || storyTitle,
+        referencesText: parsed.referencesText || referencesText,
+        posts: finalPosts,
+        personaName,
+        product,
+        promoPlacement,
+        engineUsed,
+      });
+
+      res.status(201).json(saved);
+    } catch (err) {
+      res.status(400).json({ error: err?.message || 'Could not save Sahabah draft.' });
+    }
+  });
+
+  router.post('/threads/sahabah/generate', requireAdmin, async (req, res) => {
+    try {
+      const resolved = resolveStoryInputs(req.body || {});
+      const generated = await generateSahabahStoryViaOpenRouter(resolved);
+      const saved = saveSahabahDraftAndHistory({
+        ...generated,
+        personaName: resolved.personaName,
+        product: resolved.product,
+      });
+      res.status(201).json(saved);
+    } catch (err) {
+      res.status(500).json({ error: err?.message || 'Failed to generate story via OpenRouter.' });
+    }
+  });
+
+  router.get('/threads/sahabah/drip-status', requireAdmin, (_req, res) => {
+    res.json({ ...sahabahDripJob });
+  });
+
+  router.post('/threads/sahabah/stop-drip', requireAdmin, (_req, res) => {
+    if (!sahabahDripJob.running) {
+      return res.status(400).json({ error: 'No active story drip publishing job is currently running.' });
+    }
+    sahabahDripJob.cancelRequested = true;
+    sahabahDripJob.nextDelaySec = 0;
+    sahabahDripJob.nextPublishAt = null;
+    if (typeof sahabahDripWakeup === 'function') {
+      sahabahDripWakeup();
+    }
+    res.json({ ok: true, job: { ...sahabahDripJob } });
+  });
+
+  router.post('/threads/sahabah/dismiss-drip', requireAdmin, (_req, res) => {
+    if (sahabahDripJob.running) {
+      return res.status(409).json({ error: 'Cannot dismiss while drip publishing is still running.' });
+    }
+    sahabahDripJob = {
+      running: false,
+      cancelRequested: false,
+      status: 'idle',
+      draftId: null,
+      topic: '',
+      accountUsername: '',
+      current: 0,
+      total: 0,
+      nextDelaySec: 0,
+      nextPublishAt: null,
+      publishedIds: [],
+      error: '',
+      startedAt: null,
+      finishedAt: null,
+    };
+    res.json({ ok: true, job: { ...sahabahDripJob } });
+  });
+
+  router.post('/threads/sahabah/image-prompts', requireAdmin, async (req, res) => {
+    try {
+      const {
+        topic = '',
+        sahabahName = '',
+        posts = [],
+        indices = [],
+        hasReferenceImage = false,
+        geminiUrl = 'https://gemini.google.com/app',
+      } = req.body || {};
+
+      const postsArr = typeof posts === 'string' ? JSON.parse(posts) : posts;
+      if (!Array.isArray(postsArr) || postsArr.length === 0) {
+        return res.status(400).json({ error: 'At least 1 thread post is required.' });
+      }
+
+      const prompts = await generateTailoredImagePrompts({
+        topic,
+        sahabahName,
+        posts: postsArr,
+        indices,
+        hasReferenceImage: Boolean(hasReferenceImage),
+      });
+
+      res.json({
+        ok: true,
+        prompts,
+        geminiUrl: String(geminiUrl || 'https://gemini.google.com/app'),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err?.message || 'Failed to build thread image prompts.' });
+    }
+  });
+
+  function resolvePublicMediaUrl(rawUrl) {
+    const val = String(rawUrl || '').trim();
+    if (!val) return null;
+    const publicBase = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
+    if (val.startsWith('/')) {
+      return publicBase ? `${publicBase}${val}` : val;
+    }
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(val)) {
+      if (publicBase) {
+        try {
+          const parsed = new URL(val);
+          return `${publicBase}${parsed.pathname}${parsed.search}`;
+        } catch {
+          return val;
+        }
+      }
+    }
+    return val;
+  }
+
+  router.post('/threads/sahabah/publish-drip', requireAdmin, async (req, res) => {
+    if (sahabahDripJob.running) {
+      return res.status(409).json({ error: 'Another story thread is currently publishing in the background.' });
+    }
+
+    const { topic, posts, personas, draftId } = req.body || {};
+    const postsArr = (typeof posts === 'string' ? JSON.parse(posts) : posts || [])
+      .map((p) =>
+        typeof p === 'string'
+          ? { content: p, imageUrl: null }
+          : {
+              content: String(p?.content || '').trim(),
+              imageUrl: p?.imageUrl ? resolvePublicMediaUrl(p.imageUrl) : null,
+            }
+      )
+      .filter((p) => p.content.length > 0);
+
+    if (!topic || postsArr.length === 0) {
+      return res.status(400).json({ error: 'topic and at least 1 thread post are required.' });
+    }
+
+    const hasPrivateImageUrl = postsArr.some(
+      (p) =>
+        p.imageUrl &&
+        !/^https:\/\/(?!localhost\b|127\.0\.0\.1\b|192\.168\.|10\.)/i.test(p.imageUrl)
+    );
+    if (hasPrivateImageUrl) {
+      return res.status(400).json({
+        error:
+          'Meta Threads API requires public HTTPS URLs for attached images (localhost cannot be reached by Meta). Set PUBLIC_BASE_URL in .env using a public domain/Cloudflare Tunnel/ngrok, or test draft image generation without publishing yet.',
+      });
+    }
+
+    const defaultAcc = resolveDefaultThreadsAccount();
+    const accessToken = defaultAcc?.api_key || getThreadsToken();
+    if (!accessToken) {
+      return res.status(400).json({
+        error: 'Default Threads account token / THREADS_API_KEY is not configured yet. Connect your default Threads account first.',
+      });
+    }
+
+    const resolvedUsername =
+      defaultAcc?.username || (await resolveEnvThreadsUsername(accessToken)) || '.env THREADS_API_KEY';
+
+    sahabahDripJob = {
+      running: true,
+      cancelRequested: false,
+      status: 'running',
+      draftId: draftId ? Number(draftId) : null,
+      topic: String(topic),
+      accountUsername: resolvedUsername.startsWith('.') ? resolvedUsername : `@${resolvedUsername}`,
+      current: 0,
+      total: postsArr.length,
+      nextDelaySec: 0,
+      nextPublishAt: null,
+      publishedIds: [],
+      error: '',
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+
+    // Launch anti-ban background drip loop (15s to 45s random delay between connected replies)
+    (async () => {
+      let replyToId = null;
+      let firstPostId = null;
+      try {
+        for (let i = 0; i < postsArr.length; i++) {
+          if (sahabahDripJob.cancelRequested) break;
+
+          if (i > 0) {
+            const delayMs = 15_000 + Math.floor(Math.random() * 30_001);
+            sahabahDripJob.nextDelaySec = Math.round(delayMs / 1000);
+            sahabahDripJob.nextPublishAt = new Date(Date.now() + delayMs).toISOString();
+            await new Promise((resolve) => {
+              let settled = false;
+              const timer = setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  sahabahDripWakeup = null;
+                  resolve();
+                }
+              }, delayMs);
+              sahabahDripWakeup = () => {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timer);
+                  sahabahDripWakeup = null;
+                  resolve();
+                }
+              };
+            });
+          }
+
+          if (sahabahDripJob.cancelRequested) break;
+
+          sahabahDripJob.nextDelaySec = 0;
+          sahabahDripJob.nextPublishAt = null;
+          const text = buildPostText(postsArr[i], false);
+          const itemImageUrl = postsArr[i]?.imageUrl || null;
+          const containerBody = {
+            media_type: itemImageUrl ? 'IMAGE' : 'TEXT',
+            text,
+            ...(itemImageUrl ? { image_url: itemImageUrl } : {}),
+            ...(replyToId ? { reply_to_id: replyToId } : {}),
+          };
+
+          const containerId = await createContainer(containerBody, accessToken);
+          let postId;
+          try {
+            postId = await publishContainer(containerId, accessToken);
+          } catch (pubErr) {
+            // If container vanished/expired transiently on Meta CDN (code 24 / 4279009), recreate container once
+            if (isTransientMediaNotReadyError(400, pubErr?.message) && !sahabahDripJob.cancelRequested) {
+              const retryContainerId = await createContainer(containerBody, accessToken);
+              postId = await publishContainer(retryContainerId, accessToken);
+            } else {
+              throw pubErr;
+            }
+          }
+          if (!firstPostId) firstPostId = postId;
+          replyToId = postId;
+          sahabahDripJob.current = i + 1;
+          sahabahDripJob.publishedIds.push(postId);
+        }
+
+        const now = new Date().toISOString();
+        if (sahabahDripJob.cancelRequested) {
+          sahabahDripJob.running = false;
+          sahabahDripJob.status = 'stopped';
+          sahabahDripJob.finishedAt = now;
+          return;
+        }
+
+        db.prepare(
+          `INSERT INTO threads_posts
+            (topic, posts, personas, post_type, status, is_draft, published_at, threads_post_id, created_at, updated_at)
+           VALUES (?, ?, ?, 'thread', 'success', 'false', ?, ?, ?, ?)`
+        ).run(
+          String(topic),
+          JSON.stringify(postsArr),
+          Array.isArray(personas) ? personas.join(',') : String(personas || ''),
+          now,
+          firstPostId,
+          now,
+          now
+        );
+
+        if (draftId) {
+          db.prepare('DELETE FROM threads_posts WHERE id = ?').run(Number(draftId));
+          db.prepare("UPDATE sahabah_story_history SET status = 'published' WHERE draft_id = ?").run(
+            Number(draftId)
+          );
+        }
+
+        sahabahDripJob.running = false;
+        sahabahDripJob.status = 'completed';
+        sahabahDripJob.finishedAt = now;
+      } catch (err) {
+        const now = new Date().toISOString();
+        db.prepare(
+          `INSERT INTO threads_posts
+            (topic, posts, personas, post_type, status, is_draft, error_message, threads_post_id, created_at, updated_at)
+           VALUES (?, ?, ?, 'thread', 'failed', 'false', ?, ?, ?, ?)`
+        ).run(
+          String(topic),
+          JSON.stringify(postsArr),
+          Array.isArray(personas) ? personas.join(',') : String(personas || ''),
+          err?.message || 'Drip publish failed',
+          firstPostId,
+          now,
+          now
+        );
+        sahabahDripJob.running = false;
+        sahabahDripJob.status = 'failed';
+        sahabahDripJob.error = err?.message || 'Drip publish failed';
+        sahabahDripJob.finishedAt = now;
+      }
+    })();
+
+    res.status(202).json({ ok: true, job: { ...sahabahDripJob } });
   });
 
   return router;

@@ -20,6 +20,7 @@ import {
 import { getStoredToken } from '../api';
 
 export const BUILTIN_PERSONAS = [
+  { name: 'Aku (Default Storyteller)', desc: 'Gaya santai "aku/geng/korang", campur BM + English, tak skema' },
   { name: 'Professional Marketer', desc: 'Corporate B2B tone, data-driven' },
   { name: 'Corporate Executive', desc: 'C-suite voice, strategic thinking' },
   { name: 'Friendly Brand Voice', desc: 'Warm, approachable, community-focused' },

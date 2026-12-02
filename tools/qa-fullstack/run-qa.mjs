@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inferCategorySlug } from '../../src/utils/autoTags.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -297,6 +298,191 @@ async function run() {
     });
     assert(badExtractOne.status === 400, 'Chrome extract-one validates http/https URLs');
 
+    const unauthExtImport = await fetch(`${BASE_URL}/api/admin/chrome-extension/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://s.shopee.com.my/qa-ext' }),
+    });
+    assert(unauthExtImport.status === 401, 'Chrome Extension import requires admin authentication');
+
+    const extManifest = JSON.parse(
+      fs.readFileSync(path.join(ROOT, 'chrome-extension', 'manifest.json'), 'utf8')
+    );
+    const extIconsExist =
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'icons', 'icon16.png')) &&
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'icons', 'icon48.png')) &&
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'icons', 'icon128.png')) &&
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'extractor.js')) &&
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'popup.js'));
+    assert(
+      extManifest.manifest_version === 3 && extIconsExist,
+      'Chrome Extension Manifest V3 bundle & PNG icons are valid'
+    );
+
+    const extImportRes = await fetch(`${BASE_URL}/api/admin/chrome-extension/import`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: 'https://s.shopee.com.my/qa-ext-case',
+        platform: 'shopee',
+        title: 'UNIQ MagClick iPhone 18 Pro Magsafe Phone Case',
+        price: 89.9,
+        rating: 4.9,
+        soldCount: 420,
+        categorySlug: 'auto',
+        images: ['/icons/icon-512.svg'],
+      }),
+    });
+    const extImportJson = await extImportRes.json();
+    assert(
+      extImportRes.status === 201 &&
+        extImportJson.ok === true &&
+        extImportJson.product?.category_slug === 'mobile-accessories' &&
+        extImportJson.product?.tags?.split(',').filter((t) => t.trim()).length >= 5,
+      'Chrome Extension import creates SQLite product with auto-detected category and 5+ smart tags'
+    );
+
+    const extAttachRes = await fetch(`${BASE_URL}/api/admin/chrome-extension/import`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        targetProductId: extImportJson.product.id,
+        url: 'https://s.lazada.com.my/qa-ext-case-lazada',
+        platform: 'lazada',
+        title: 'UNIQ MagClick iPhone 18 Pro Magsafe Phone Case Lazada',
+        price: 79.9,
+        rating: 4.5,
+        soldCount: 600,
+        images: [],
+      }),
+    });
+    const extAttachJson = await extAttachRes.json();
+    assert(
+      extAttachRes.status === 200 &&
+        extAttachJson.action === 'updated' &&
+        extAttachJson.product?.id === extImportJson.product.id &&
+        extAttachJson.product?.shopee_url === 'https://s.shopee.com.my/qa-ext-case' &&
+        extAttachJson.product?.lazada_url === 'https://s.lazada.com.my/qa-ext-case-lazada' &&
+        extAttachJson.product?.shopee_price === 89.9 &&
+        extAttachJson.product?.lazada_price === 79.9 &&
+        extAttachJson.product?.reliability_score === 4.7,
+      'Chrome Extension attach merges Lazada store onto existing Shopee product cleanly'
+    );
+
+    // Test Sahabah Stories multi-thread context, 2-Agent prompts, draft creation with multi-links & drip-status
+    const sahabahCtxRes = await fetch(`${BASE_URL}/api/threads/sahabah/context`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
+    const ctxCodes = (sahabahCtxRes.products || []).map((p) =>
+      Number.parseInt(String(p.code || '').replace(/[^0-9]/g, ''), 10)
+    );
+    const codesSortedAsc = ctxCodes.every((num, idx) => idx === 0 || ctxCodes[idx - 1] <= num);
+    const sahabahPrompts = await fetch(`${BASE_URL}/api/threads/sahabah/prompts`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        personaName: 'Aku (Default Storyteller)',
+        productId: extImportJson.product.id,
+        promoPlacement: 'mid',
+        targetThreads: 12,
+      }),
+    }).then((r) => r.json());
+    assert(
+      Array.isArray(sahabahCtxRes.products) &&
+        codesSortedAsc &&
+        sahabahPrompts.agent1Prompt?.includes('Hayatus Sahabah') &&
+        sahabahPrompts.agent2Prompt?.includes('Aku (Default Storyteller)') &&
+        sahabahPrompts.agent2Prompt?.includes('https://s.shopee.com.my/qa-ext-case') &&
+        sahabahPrompts.agent2Prompt?.includes('https://s.lazada.com.my/qa-ext-case-lazada') &&
+        sahabahPrompts.geminiUrl?.includes('gemini.google.com/u/1/app'),
+      'Sahabah Stories builds 2-Agent Gemini prompts with Aku default voice and ALL attached store links'
+    );
+
+    const sampleTenThreads = JSON.stringify({
+      sahabahName: 'Saidina Abdullah bin Hudhafah al-Sahmi r.a.',
+      storyTitle: 'Kisah Sahabat: Abdullah bin Hudhafah & Surat Rasullah',
+      referencesText: 'Hayatus Sahabah, Jilid 1; Siyar A\'lam an-Nubala, Imam al-Dhahabi',
+      posts: Array.from({ length: 11 }, (_, i) => ({
+        content:
+          i === 0
+            ? 'Assalamualaikum geng, harini aku macam nak bercerita sikit, tentang kisah sahabat nabi yang jarang kita dengar.'
+            : `Bahagian ${i + 1}: Kisah keberanian dan keteguhan iman yang buat kita termenung panjang bila ingat balik sejarah sebenar.`,
+      })),
+    });
+    const sahabahDraftRes = await fetch(`${BASE_URL}/api/threads/sahabah/draft`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        rawOutput: sampleTenThreads,
+        personaName: 'Aku (Default Storyteller)',
+        productId: extImportJson.product.id,
+        promoPlacement: 'mid',
+        engineUsed: 'gemini-extension',
+      }),
+    });
+    const sahabahDraftJson = await sahabahDraftRes.json();
+    const dripStatusCheck = await fetch(`${BASE_URL}/api/threads/sahabah/drip-status`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
+    const ctxAfterDraft = await fetch(`${BASE_URL}/api/threads/sahabah/context`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
+    const promotedItemCtx = ctxAfterDraft.products?.find(
+      (p) => Number(p.id) === Number(extImportJson.product.id)
+    );
+    const stopDripIdleRes = await fetch(`${BASE_URL}/api/threads/sahabah/stop-drip`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    const joinedPosts = (sahabahDraftJson.draft?.posts || []).map((p) => p.content).join('\n');
+    assert(
+      sahabahDraftRes.status === 201 &&
+        sahabahDraftJson.draft?.isDraft === true &&
+        sahabahDraftJson.draft?.posts?.length >= 12 &&
+        sahabahDraftJson.draft?.posts?.every((p) => p.content.length <= 495) &&
+        joinedPosts.includes('https://s.shopee.com.my/qa-ext-case') &&
+        joinedPosts.includes('https://s.lazada.com.my/qa-ext-case-lazada') &&
+        joinedPosts.includes('Pause iklan kejap geng') &&
+        joinedPosts.includes('Okay back to the story') &&
+        joinedPosts.includes('Hayatus Sahabah') &&
+        promotedItemCtx?.hasBeenPromoted === true &&
+        promotedItemCtx?.promotedCount >= 1 &&
+        dripStatusCheck.status === 'idle' &&
+        stopDripIdleRes.status === 400,
+      'Sahabah draft endpoint saves 10-20 threads (<= 495 chars), flags previously promoted product in context, and drip-status/stop-drip works'
+    );
+
+    const imgPromptsRes = await fetch(`${BASE_URL}/api/threads/sahabah/image-prompts`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        topic: 'Kisah Gabenor Kena 4 Aduan Rasmi',
+        sahabahName: "Sa'id bin Amir al-Jumahi r.a.",
+        posts: sahabahDraftJson.draft?.posts || [],
+        indices: [0, 1],
+        hasReferenceImage: true,
+        geminiUrl: 'https://gemini.google.com/app',
+      }),
+    }).then((r) => r.json());
+    assert(
+      imgPromptsRes.ok === true &&
+        Array.isArray(imgPromptsRes.prompts) &&
+        imgPromptsRes.prompts.length === 2 &&
+        imgPromptsRes.prompts[0].prompt.includes('medium-long wavy curly black hair parted in the middle') &&
+        imgPromptsRes.prompts[0].prompt.includes('dark grey open zip-up hoodie') &&
+        imgPromptsRes.prompts[0].prompt.includes('ONLY ONE black digital smartwatch on his LEFT wrist') &&
+        imgPromptsRes.prompts[0].prompt.includes('right wrist is completely bare') &&
+        imgPromptsRes.prompts[0].prompt.includes('NEVER depict Prophet Muhammad') &&
+        imgPromptsRes.prompts[0].prompt !== imgPromptsRes.prompts[1].prompt,
+      'Sahabah image-prompts API builds consistent storyteller character prompts (1 watch left wrist + varied positions) for Gemini Web'
+    );
+
+    const extBridgeFilesExist =
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'bridge.js')) &&
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'background.js')) &&
+      fs.existsSync(path.join(ROOT, 'chrome-extension', 'gemini_runner.js'));
+    assert(extBridgeFilesExist, 'Chrome Extension Gemini Web 2-Agent bridge scripts exist');
+
     const galleryCreate = await fetch(`${BASE_URL}/api/admin/products`, {
       method: 'POST',
       headers: authHeaders,
@@ -371,7 +557,9 @@ async function run() {
     const lazadaSamplePath = path.join(ROOT, 'data', 'qa_lazada_sample.html');
     fs.writeFileSync(
       lazadaSamplePath,
-      `<!doctype html><html><head><title>UGREEN 65W | Lazada</title></head><body>
+      `<!doctype html><html><head><title>UGREEN 65W | Lazada</title>
+      <script type="application/ld+json">{"@type":"Product","name":"UGREEN 65W","category":"Mobile & Tablet > Mobile Accessories > Wall Chargers"}</script>
+      </head><body>
       <h1 class="pdp-mod-product-badge-title-v2"><img src="https://img.lazcdn.com/g/tps/imgextra/i4/O1CN01YxEyp41Pm0TSbDFdc_!!6000000001882-2-tps-130-40.png" class="pdp-mod-product-badge" alt="LazMall">【SIRIM Certificate】UGREEN 3 Ports 65W GaN Charger</h1>
       <div class="pdp-review-summary-v2"><span class="container-star-v2-score">5</span><span class="container-star-v2-count">(1396)</span></div>
       <div class="pdp-v2-product-price-content"><div class="pdp-v2-product-price-content-salePrice"><span class="pdp-v2-product-price-content-salePrice-sign">RM</span><span class="pdp-v2-product-price-content-salePrice-amount">60.03</span></div><div class="pdp-v2-product-price-content-originalPrice"><span class="pdp-v2-product-price-content-originalPrice-amount">RM159.00</span></div></div>
@@ -396,22 +584,82 @@ async function run() {
     assert(
       lazadaExtractRun.status === 0 &&
         extractedLazada.title?.includes('UGREEN 3 Ports 65W GaN Charger') &&
+        extractedLazada.categoryHint?.includes('Mobile Accessories') &&
         extractedLazada.price === 60.03 &&
         extractedLazada.rating === 5 &&
         extractedLazada.soldCount === 1396 &&
         Array.isArray(extractedLazada.images) &&
         extractedLazada.images.length === 3 &&
         extractedLazada.images[0] === 'https://img.lazcdn.com/g/p/f5aecef1b2f751ce38b5ec8670031c28.jpg',
-      'chrome_sync.py extracts Lazada v2 sale price (RM60.03), rating 5.0, count 1396, title, and deduplicated lazcdn gallery',
+      'chrome_sync.py extracts Lazada v2 sale price (RM60.03), categoryHint, rating 5.0, count 1396, title, and deduplicated lazcdn gallery',
       lazadaExtractRun.stdout + lazadaExtractRun.stderr
     );
 
-    // Test Headless mode + safe_evaluate surviving mid-load client JS redirect
+    // Test Lazada v1 LazFlash Extra PDP: ensure slashed RM734.00 is ignored in favor of active RM343.06 + ALL full-res gallery images extracted
+    const lazadaV1Path = path.join(ROOT, 'data', 'qa_lazada_v1_sample.html');
+    fs.writeFileSync(
+      lazadaV1Path,
+      `<!doctype html><html><head><title>OKDO HS6X | Lazada</title>
+      <script type="application/ld+json">{"@type":"Product","name":"OKDO HS6X Electric Standing Desk","offers":{"@type":"Offer","price":734,"lowPrice":343.06}}</script>
+      </head><body>
+      <h1 class="pdp-mod-product-badge-title">OKDO HS6X Electric Standing Desk</h1>
+      <div class="pdp-product-price">
+        <span class="pdp-price pdp-price_type_deleted pdp-price_color_lightgray pdp-price_size_xs" style="text-decoration: line-through;">RM734.00</span>
+        <span class="pdp-price pdp-price_type_normal pdp-price_color_orange pdp-price_size_xl">RM343.06</span>
+      </div>
+      <div id="module_item_gallery_1">
+        <div class="gallery-preview-panel"><img class="gallery-preview-panel__image" src="https://my-live-01.slatic.net/p/img1.jpg_720x720q80.jpg_.webp"></div>
+        <div class="next-slick-track">
+          <div class="next-slick-slide"><div class="item-gallery__thumbnail"><img class="item-gallery__thumbnail-image" src="https://my-live-01.slatic.net/p/img1.jpg_80x80q80.jpg_.webp"></div></div>
+          <div class="next-slick-slide"><div class="item-gallery__thumbnail"><img class="item-gallery__thumbnail-image" src="https://img.lazcdn.com/g/ff/kf/img2.jpg_80x80q80.jpg_.webp"></div></div>
+          <div class="next-slick-slide"><div class="item-gallery__thumbnail"><img class="item-gallery__thumbnail-image" data-src="https://img.lazcdn.com/g/p/img3.png_120x120q80.png_.webp"></div></div>
+          <div class="next-slick-slide"><div class="item-gallery__thumbnail"><img class="item-gallery__thumbnail-image" src="https://my-test-11.slatic.net/p/img4.jpg_80x80q80.webp"></div></div>
+          <div class="next-slick-slide"><div class="item-gallery__thumbnail"><img class="item-gallery__thumbnail-image" src="https://img.lazcdn.com/g/p/img5.jpg_360x360q75.jpg"></div></div>
+          <div class="next-slick-slide"><div class="item-gallery__thumbnail"><img class="item-gallery__thumbnail-image" src="https://img.lazcdn.com/g/p/img6.jpg_80x80q80.jpg_.webp"></div></div>
+        </div>
+      </div>
+      </body></html>`,
+      'utf8'
+    );
+    const lazadaV1Run = spawnSync(
+      'python',
+      ['tools/chrome_sync.py', '--test-html', lazadaV1Path],
+      { cwd: ROOT, encoding: 'utf8' }
+    );
+    try {
+      fs.unlinkSync(lazadaV1Path);
+    } catch {}
+    const extractedV1 = JSON.parse((lazadaV1Run.stdout || '{}').trim() || '{}');
+    assert(
+      lazadaV1Run.status === 0 &&
+        extractedV1.price === 343.06 &&
+        Array.isArray(extractedV1.images) &&
+        extractedV1.images.length === 6 &&
+        extractedV1.images.every((u) => !/_\d+x\d+/i.test(u)),
+      `chrome_sync.py ignores Lazada v1 slashed RM734.00 and extracts all 6 full-res gallery images (got ${extractedV1.price}, ${extractedV1.images?.length} imgs)`,
+      lazadaV1Run.stdout + lazadaV1Run.stderr
+    );
+
+    assert(
+      inferCategorySlug({
+        title: 'UNIQ MagClick Lyden iPhone 18 Pro Series Magsafe Phone Case',
+        sourceCategory: 'Mobile & Tablet > Phone Cases',
+      }) === 'mobile-accessories' &&
+        inferCategorySlug({ title: 'Sony WF-1000XM5 Wireless ANC Earbuds' }) === 'audio' &&
+        inferCategorySlug({ title: 'Dumex Dugro 4 - Fruit & Veg (750g x 3)' }) === 'baby-kids' &&
+        inferCategorySlug({ title: 'PS5 Playstation 5 Disc Edition Console' }) === 'gaming' &&
+        inferCategorySlug({ title: 'Baseus 70mai Pro Plus Dash Cam', sourceCategory: 'Automotive > Car Electronics' }) === 'automotive',
+      'inferCategorySlug auto-selects accurate category slug from product title & breadcrumb categoryHint'
+    );
+
+    // Test Headless mode + safe_evaluate surviving mid-load client JS redirect + fast /verify/ gate exit
     const http = await import('node:http');
     const redirectSrv = http.createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (req.url === '/short') {
         res.end('<html><body>Redirecting...<script>setTimeout(()=>location.replace("/pdp"), 120)</script></body></html>');
+      } else if (req.url?.startsWith('/verify/captcha')) {
+        res.end('<html><head><title>Shopee Verification</title></head><body><div>Security Verification - Verify to continue</div></body></html>');
       } else {
         res.end('<html><head><title>【11.11 SALE】 QA Redirect Product | Shopee Malaysia</title></head><body><h1>Mall 【11.11 SALE】 QA Redirect Product</h1><div class="nt0EaI"><div class="pyzxvq">RM199.00</div></div><div class="Ocv3B8"><span class="PfWbfd">2.5k+</span> Sold</div><span class="product-rating-overview__rating-score">4.8</span></body></html>');
       }
@@ -424,6 +672,7 @@ async function run() {
       JSON.stringify({
         urls: ['http://127.0.0.1:3098/short'],
         delaySeconds: 0,
+        waitUserSeconds: 0,
         headless: true,
         profileDir: qaHeadlessProfile,
       }),
@@ -439,6 +688,32 @@ async function run() {
       child.stderr.on('data', (d) => (stderr += d.toString()));
       child.on('close', (status) => resolve({ status, stdout, stderr }));
     });
+    const gateStart = Date.now();
+    fs.writeFileSync(
+      headlessJobPath,
+      JSON.stringify({
+        urls: ['http://127.0.0.1:3098/verify/captcha'],
+        delaySeconds: 0,
+        waitUserSeconds: 0,
+        headless: true,
+        profileDir: qaHeadlessProfile,
+      }),
+      'utf8'
+    );
+    const gateRun = await new Promise((resolve) => {
+      const child = spawn('python', ['tools/chrome_sync.py', '--input-json', headlessJobPath], {
+        cwd: ROOT,
+      });
+      let stdout = '';
+      child.stdout.on('data', (d) => (stdout += d.toString()));
+      child.on('close', (status) => resolve({ status, stdout, elapsedMs: Date.now() - gateStart }));
+    });
+    assert(
+      gateRun.status === 2 &&
+        gateRun.stdout.includes('paused_verification') &&
+        gateRun.elapsedMs < 15000,
+      `chrome_sync.py fails fast on verification/CAPTCHA gate (${gateRun.elapsedMs}ms)`
+    );
     redirectSrv.close();
     try {
       fs.unlinkSync(headlessJobPath);
@@ -535,7 +810,7 @@ with sync_playwright() as p:
     # Category carousel scroll arrows + View All toggle + Smart Search Category filter
     assert page.get_by_role("button", name="Scroll categories right").is_enabled(), "Categories right scroll arrow must be enabled"
     page.get_by_role("button", name="Scroll categories right").click()
-    page.wait_for_timeout(350)
+    page.wait_for_function("() => { const b = document.querySelector('[aria-label*=left][aria-label*=categories]'); return Boolean(b && !b.disabled); }", timeout=3000)
     assert page.get_by_role("button", name="Scroll categories left").is_enabled(), "Categories left scroll arrow must enable after scrolling right"
     page.get_by_role("button", name="View All").click()
     page.wait_for_timeout(150)
@@ -643,10 +918,15 @@ with sync_playwright() as p:
     labels = page.locator("form label").all_inner_texts()
     assert labels == ["Username *", "Current Password *", "New Password", "Confirmation Password"], f"Unexpected Change Password labels: {labels}"
 
-    # Check Add Product form: 26+ ASCII categories inside searchable scrollable dropdown, auto >=5 tags, Chrome Sync only (no legacy sync buttons), file-only image upload
+    # Check Add Product dialog box: asks user to choose Use Chrome Sync or Add Manually first
     page.get_by_role("button", name="Catalog").click()
     page.get_by_role("button", name="Add Product").click()
     page.wait_for_timeout(200)
+    assert page.get_by_role("dialog").is_visible(), "Add Product must open inside a modal dialog box"
+    assert page.get_by_role("button", name="Use Chrome Sync", exact=False).is_visible(), "Add Product dialog must offer Use Chrome Sync option first"
+    assert page.get_by_role("button", name="Add Manually", exact=False).is_visible(), "Add Product dialog must offer Add Manually option first"
+    page.get_by_role("button", name="Add Manually", exact=False).click()
+    page.wait_for_timeout(150)
     page.get_by_role("button", name="Select category").click()
     page.wait_for_timeout(150)
     cat_opts = page.locator("[role='listbox'][aria-label='Category options'] [role='option']").all_inner_texts()
@@ -666,10 +946,127 @@ with sync_playwright() as p:
     assert page.get_by_placeholder("https://... or /uploads/...").count() == 0, "Image URL input should be removed"
     assert page.locator("input[type='file'][accept='image/*']").count() == 1, "Image file upload input must exist"
     assert page.get_by_role("button", name="Chrome Sync", exact=True).first.is_visible(), "Chrome Sync button must appear on store cards"
+    assert page.get_by_role("button", name="Open Browser", exact=True).get_attribute("aria-pressed") == "true", "Open Browser must be selected by default for Chrome Sync"
+    assert page.get_by_role("button", name="Headless", exact=True).get_attribute("aria-pressed") == "false", "Headless must start unselected"
+    page.get_by_role("button", name="Headless", exact=True).click()
+    assert page.get_by_role("button", name="Headless", exact=True).get_attribute("aria-pressed") == "true", "Admin can toggle Chrome Sync to Headless mode"
+    page.get_by_role("button", name="Open Browser", exact=True).click()
+    assert page.get_by_role("button", name="Open Browser", exact=True).get_attribute("aria-pressed") == "true", "Admin can toggle Chrome Sync back to Open Browser mode"
     assert page.get_by_role("button", name="Bookmarklet Sync").count() == 0, "Bookmarklet Sync must be removed"
     assert page.get_by_role("button", name="Paste Sync").count() == 0, "Paste Sync must be removed"
     assert page.get_by_role("button", name="Quick Paste").count() == 0, "Quick Paste must be removed"
     assert page.get_by_role("button", name="Auto-Fetch").count() == 0, "Auto-Fetch must be removed"
+    page.get_by_role("button", name="Cancel").click()
+    page.wait_for_timeout(150)
+
+    # Check Edit Product image gallery delete & add controls on multi-image item
+    page.locator("[data-testid='admin-catalog-row']", has_text="PS5 Gallery QA Item").first.get_by_role("button", name="Edit").click()
+    page.wait_for_timeout(200)
+    assert page.get_by_role("button", name="Delete product image 1").is_visible(), "Edit Product form must show Delete button on image thumbnails"
+    assert page.get_by_role("button", name="Delete product image 2").is_visible(), "Edit Product form must show gallery image 2 with Delete button"
+    page.get_by_role("button", name="Delete product image 2").click()
+    page.wait_for_timeout(150)
+    assert page.get_by_role("button", name="Delete product image 2").count() == 0, "Deleting gallery image 2 must remove it from the form"
+    page.get_by_role("button", name="Cancel").click()
+    page.wait_for_timeout(150)
+
+    # Check AI Posting -> Sahabah Stories full Playwright E2E flow (product list, repeat-promo dialog, Gemini extension bridge -> Draft editor + Visuals)
+    page.evaluate("""() => {
+      window.__qaGeminiCalls = [];
+      window.__qaGeminiImageCalls = [];
+      const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      window.addEventListener('message', (ev) => {
+        if (ev.source !== window || !ev.data || typeof ev.data !== 'object') return;
+        if (ev.data.type === 'BAH_EXTENSION_PING') {
+          window.postMessage({ type: 'BAH_EXTENSION_PONG', requestId: ev.data.requestId, version: '1.2.0', capabilities: ['clipper', 'gemini-web-story', 'gemini-web-images'] }, '*');
+        } else if (ev.data.type === 'BAH_GEMINI_STORY_START') {
+          window.__qaGeminiCalls.push(ev.data.payload);
+          const mockThreads = {
+            sahabahName: "Saidina Sa'id bin Amir al-Jumahi r.a.",
+            storyTitle: "Kisah Sahabat: Sa'id bin Amir & Gabenor Yang Paling Zuhud",
+            referencesText: "Hayatus Sahabah, Jilid 2; Siyar A'lam an-Nubala, Imam al-Dhahabi",
+            posts: Array.from({ length: 11 }, (_, idx) => ({
+              content: idx === 0
+                ? "Assalamualaikum geng, harini aku macam nak bercerita sikit, tentang kisah sahabat nabi yang jarang kita dengar."
+                : "Thread " + (idx + 1) + ": Saidina Umar terkejut bila penduduk Homs senaraikan gabenor mereka sendiri sebagai orang miskin."
+            }))
+          };
+          setTimeout(() => {
+            window.postMessage({ type: 'BAH_GEMINI_STORY_RESULT', requestId: ev.data.requestId, ok: true, rawOutput: JSON.stringify(mockThreads) }, '*');
+          }, 80);
+        } else if (ev.data.type === 'BAH_GEMINI_IMAGES_START') {
+          window.__qaGeminiImageCalls.push(ev.data.payload);
+          const items = Array.isArray(ev.data.payload?.items) ? ev.data.payload.items : [];
+          setTimeout(() => {
+            window.postMessage({
+              type: 'BAH_GEMINI_IMAGES_RESULT',
+              requestId: ev.data.requestId,
+              ok: true,
+              images: items.map((it) => ({ index: it.index, ok: true, dataUrl: tinyPng })),
+            }, '*');
+          }, 80);
+        }
+      });
+    }""")
+    page.get_by_label("Admin sidebar").get_by_role("button", name="AI Posting").click()
+    page.wait_for_timeout(200)
+    page.get_by_role("button", name="Sahabah Stories").click()
+    page.wait_for_timeout(400)
+    assert page.get_by_text("Hayatus Sahabah Storyteller").is_visible(), "Sahabah Stories heading must appear in AI Posting"
+    assert page.get_by_text("Gemini Extension Ready (v1.2.0)").is_visible(), "Extension Ready pill must detect bridge"
+    assert page.get_by_text("endpoints (404)").count() == 0, "Backend Sahabah endpoints must NOT return 404"
+    page.get_by_role("button", name="Select storyteller voice").click()
+    page.wait_for_timeout(150)
+    voice_listbox = page.get_by_role("listbox", name="Storyteller voice options")
+    assert voice_listbox.is_visible(), "Scrollable Smart Search persona voice dropdown must open"
+    page.get_by_placeholder("Smart search voice", exact=False).fill("cikgu")
+    page.wait_for_timeout(150)
+    assert voice_listbox.get_by_text("Cikgu Azizah", exact=False).is_visible(), "Smart search voice must match synonym/persona"
+    page.get_by_label("Clear voice search").click()
+    voice_listbox.get_by_text("Aku (Default Storyteller)").first.click()
+    page.wait_for_timeout(100)
+    page.get_by_role("button", name="Select product promo").click()
+    page.wait_for_timeout(150)
+    prod_listbox = page.get_by_role("listbox", name="Product promo options")
+    assert prod_listbox.is_visible(), "Scrollable Smart Search product dropdown must open"
+    assert prod_listbox.get_by_text("Auto-Pick").count() == 0, "Auto-Pick option must be removed from product selector"
+    assert prod_listbox.locator("[role='option']").count() >= 5, "Product selector must list real catalog products"
+    page.get_by_placeholder("Smart search product", exact=False).fill("UNIQ")
+    page.wait_for_timeout(150)
+    prod_listbox.locator("[data-product-id='${extImportJson.product.id}']").click()
+    page.wait_for_timeout(200)
+    assert page.get_by_role("heading", name="Product Previously Promoted").is_visible(), "Re-promoting a product must prompt confirmation dialog"
+    page.get_by_role("button", name="Yes, Proceed Anyway").click()
+    page.wait_for_timeout(150)
+    assert page.get_by_text("Previously promoted (1x)").is_visible(), "Confirmed previously promoted badge must show"
+    page.get_by_role("button", name="Generate Story Draft via Gemini").click()
+    page.wait_for_timeout(700)
+    assert page.get_by_text("Review & Edit Story Draft").is_visible(), "Gemini Web result must create and display editable multi-thread Story Draft"
+    gemini_payloads = page.evaluate("() => window.__qaGeminiCalls")
+    assert len(gemini_payloads) == 1 and "gemini.google.com/u/1/app" in gemini_payloads[0].get("geminiUrl", ""), "Extension bridge must receive Gemini URL & prompts"
+    assert page.get_by_role("button", name="Save Draft Edits").is_visible(), "Draft editor must allow saving edits"
+    assert page.get_by_role("button", name="Publish Thread (15–45s Drip)").is_visible(), "Draft editor must expose 15-45s drip publish button"
+    page.get_by_placeholder("Story Title").fill("Kisah Sahabat Updated QA Title")
+    page.get_by_role("button", name="Save Draft Edits").click()
+    page.wait_for_timeout(150)
+    assert page.get_by_role("heading", name="Save Draft Changes?").is_visible(), "Save Draft Edits must open confirmation modal"
+    page.get_by_role("button", name="Yes, Save Draft").click()
+    page.wait_for_timeout(300)
+    assert page.get_by_role("heading", name="Draft Changes Saved").is_visible(), "Save Draft Edits must show success result modal"
+    page.get_by_role("button", name="Done").click()
+    page.wait_for_timeout(150)
+    assert page.get_by_role("button", name="Text Only (No Images)").get_attribute("aria-pressed") == "true", "Text Only option must be selectable by default"
+    page.get_by_role("button", name="With Story Visuals (Gemini)").click()
+    page.wait_for_timeout(150)
+    page.get_by_role("button", name="Generate Story Images via Gemini").click()
+    page.get_by_role("heading", name="Gemini Story Visuals Ready").wait_for(timeout=20000)
+    assert page.get_by_role("heading", name="Gemini Story Visuals Ready").is_visible(), "Gemini Web visual batch must attach images and show completion modal"
+    page.get_by_role("button", name="Done").click()
+    page.wait_for_timeout(150)
+    assert page.get_by_text("Image Attached").count() >= 2, "Generated visuals must attach to draft thread cards"
+    page.get_by_role("button", name="Clear All Images (Text Only)").click()
+    page.wait_for_timeout(150)
+    assert page.get_by_text("Image Attached").count() == 0, "Clear All Images must revert draft cleanly to Text Only"
 
     # Log out cleanly via confirmation + result modal
     page.get_by_role("button", name="Log Out").click()
@@ -711,6 +1108,50 @@ with sync_playwright() as p:
     assert mpage.locator("nav[aria-label='Primary navigation']").count() == 0, "Shopper bottom dock must stay hidden on mobile /admin"
     has_overflow = mpage.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth")
     assert not has_overflow, "Mobile Admin Dashboard must have zero horizontal overflow"
+    mpage.get_by_role("button", name="Chrome Sync", exact=True).click()
+    mpage.wait_for_timeout(200)
+    assert mpage.get_by_role("button", name="Open Real Chrome").is_visible(), "Mobile Admin must show Open Real Chrome button"
+    assert mpage.get_by_role("button", name="Start Bulk Chrome Sync").is_visible(), "Mobile Admin must show Start Bulk Chrome Sync button"
+    mpage.get_by_role("button", name="Add Product").click()
+    mpage.wait_for_timeout(200)
+    assert mpage.get_by_role("dialog").is_visible(), "Mobile Add Product must open inside modal dialog box"
+    assert mpage.get_by_role("button", name="Use Chrome Sync", exact=False).is_visible(), "Mobile dialog must show Use Chrome Sync card"
+    assert mpage.get_by_role("button", name="Add Manually", exact=False).is_visible(), "Mobile dialog must show Add Manually card"
+    mpage.get_by_role("button", name="Use Chrome Sync", exact=False).click()
+    mpage.wait_for_timeout(150)
+    assert mpage.get_by_role("button", name="Fetch Product via Chrome Sync").is_visible(), "Mobile Chrome Sync step must show Fetch button"
+    assert not mpage.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth"), "Mobile Chrome Sync dialog must have zero horizontal overflow"
+    mpage.get_by_role("button", name="Back to add method selection").click()
+    mpage.wait_for_timeout(150)
+    mpage.get_by_role("button", name="Add Manually", exact=False).click()
+    mpage.wait_for_timeout(150)
+    assert not mpage.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth"), "Mobile Manual form dialog must have zero horizontal overflow"
+    assert mpage.get_by_role("button", name="Open Browser", exact=True).get_attribute("aria-pressed") == "true", "Mobile Add Product form must default to Open Browser"
+    assert mpage.get_by_role("button", name="Chrome Sync", exact=True).last.is_visible(), "Mobile Add Product form must show Chrome Sync button"
+    mpage.get_by_role("button", name="Cancel").click()
+    mpage.wait_for_timeout(150)
+    mpage.locator("nav[aria-label='Admin mobile navigation']").get_by_role("button", name="AI Posting").click()
+    mpage.wait_for_timeout(200)
+    mpage.get_by_role("button", name="Sahabah Stories").click()
+    mpage.wait_for_timeout(250)
+    mpage.get_by_role("button", name="Select storyteller voice").click()
+    mpage.wait_for_timeout(150)
+    assert mpage.get_by_role("listbox", name="Storyteller voice options").is_visible(), "Mobile Smart Search persona dropdown must open cleanly"
+    assert not mpage.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth"), "Mobile Sahabah voice dropdown must have zero horizontal overflow"
+    mpage.get_by_role("button", name="Select storyteller voice").click()
+    mpage.wait_for_timeout(100)
+    mpage.get_by_role("button", name="Select product promo").click()
+    mpage.wait_for_timeout(150)
+    assert mpage.get_by_role("listbox", name="Product promo options").is_visible(), "Mobile Smart Search product dropdown must open cleanly"
+    assert not mpage.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth"), "Mobile Sahabah Smart Search dropdown must have zero horizontal overflow"
+    mpage.get_by_role("button", name="Select storyteller voice").click()
+    mpage.wait_for_timeout(150)
+    assert mpage.get_by_role("listbox", name="Storyteller voice options").is_visible(), "Mobile Smart Search persona dropdown must open cleanly"
+    assert not mpage.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth"), "Mobile Sahabah voice dropdown must have zero horizontal overflow"
+    mpage.get_by_role("button", name="Select storyteller voice").click()
+    mpage.wait_for_timeout(100)
+    mpage.get_by_role("button", name="Select product promo").click()
+    mpage.wait_for_timeout(100)
     mpage.get_by_role("button", name="Log Out").click()
     mpage.wait_for_timeout(150)
     mpage.get_by_role("button", name="Yes, Log Out").click()

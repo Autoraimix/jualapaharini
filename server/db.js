@@ -345,6 +345,20 @@ export function initDatabase() {
       estimated_cost_usd REAL,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
+
+    CREATE TABLE IF NOT EXISTS sahabah_story_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sahabah_name TEXT NOT NULL,
+      story_title TEXT NOT NULL,
+      references_text TEXT,
+      promo_placement TEXT NOT NULL DEFAULT 'end',
+      product_id INTEGER,
+      thread_count INTEGER NOT NULL DEFAULT 0,
+      engine_used TEXT NOT NULL DEFAULT 'gemini-extension',
+      draft_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'draft',
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
   `);
 
   const adminCount = db.prepare('SELECT COUNT(*) AS count FROM admin_users').get().count;

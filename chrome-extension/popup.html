@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>BeliApaHarini Quick Clipper</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="BeliApaHarini" class="logo" />
+          <div>
+            <div class="brand-name">BeliApaHarini</div>
+            <div class="brand-sub">1-Click Product Clipper</div>
+          </div>
+        </div>
+        <button id="btn-rescan" type="button" class="icon-btn" title="Re-scan current tab">
+          ↻
+        </button>
+      </header>
+
+      <!-- Auth / Server Bar -->
+      <section id="auth-card" class="card">
+        <div id="auth-signed-in" class="auth-status hidden">
+          <div class="auth-meta">
+            <span class="dot"></span>
+            <span id="auth-label">Connected</span>
+          </div>
+          <div class="auth-actions">
+            <button id="btn-open-admin" type="button" class="chip-btn">Open Admin</button>
+            <button id="btn-sign-out" type="button" class="chip-btn muted">Sign Out</button>
+          </div>
+        </div>
+
+        <form id="login-form" class="login-form">
+          <div class="section-title">Connect to Admin Server</div>
+          <label class="field">
+            <span>Server URL</span>
+            <input id="server-url" type="url" value="http://localhost:3001" required />
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Username</span>
+              <input id="login-user" type="text" value="admin" required />
+            </label>
+            <label class="field">
+              <span>Password</span>
+              <input id="login-pass" type="password" placeholder="Admin password" required />
+            </label>
+          </div>
+          <button id="btn-login" type="submit" class="btn dark full">Sign In to BeliApaHarini</button>
+        </form>
+      </section>
+
+      <!-- Banner -->
+      <div id="banner" class="banner hidden"></div>
+
+      <!-- Not on Storefront Notice -->
+      <section id="empty-card" class="card empty-card hidden">
+        <div class="empty-title">Open any product page first</div>
+        <p class="empty-desc">
+          Browse Shopee, Lazada, TikTok Shop, or Pinduoduo normally in Chrome, open a product page,
+          then click this extension icon to save it in 1 click without bot verification.
+        </p>
+      </section>
+
+      <!-- Extracted Product Form -->
+      <form id="product-form" class="card product-form hidden">
+        <div class="preview-row">
+          <img id="hero-thumb" src="icons/icon128.png" alt="Preview" class="hero-thumb" />
+          <div class="preview-meta">
+            <div class="badges">
+              <span id="platform-badge" class="pill orange">SHOPEE</span>
+              <span id="img-count-badge" class="pill">0 HD images</span>
+            </div>
+            <div id="cat-hint" class="cat-hint"></div>
+          </div>
+        </div>
+
+        <div id="thumbs-strip" class="thumbs-strip"></div>
+
+        <!-- Multi-Store Destination Picker (New Product vs Attach to Existing Product) -->
+        <div class="target-box">
+          <div class="target-head">
+            <span>Save To (New or Compare Stores)</span>
+            <button id="btn-suggest-attach" type="button" class="suggest-pill hidden"></button>
+          </div>
+          <input
+            id="target-search"
+            type="text"
+            placeholder="Filter existing products by #code or name..."
+            class="target-filter"
+          />
+          <select id="prod-target">
+            <option value="new">+ Create New Product</option>
+          </select>
+          <div id="target-attached-info" class="target-attached hidden"></div>
+        </div>
+
+        <label class="field">
+          <span>Product Title *</span>
+          <input id="prod-title" type="text" required placeholder="Product title" />
+        </label>
+
+        <div class="grid-3">
+          <label class="field">
+            <span>Price (RM)</span>
+            <input id="prod-price" type="number" step="0.01" placeholder="0.00" />
+          </label>
+          <label class="field">
+            <span>Rating</span>
+            <input id="prod-rating" type="number" step="0.1" min="1" max="5" placeholder="4.8" />
+          </label>
+          <label class="field">
+            <span>Sold</span>
+            <input id="prod-sold" type="number" min="0" placeholder="0" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Product / Affiliate Link *</span>
+          <input id="prod-url" type="url" required placeholder="https://s.shopee.com.my/..." />
+          <small class="hint">Tip: You can replace with your short affiliate link (s.shopee / s.lazada).</small>
+        </label>
+
+        <label id="category-field" class="field">
+          <span>Category</span>
+          <select id="prod-category">
+            <option value="auto">Auto-detect from product</option>
+          </select>
+        </label>
+
+        <button id="btn-save" type="submit" class="btn primary full">
+          Save Product to BeliApaHarini
+        </button>
+      </form>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

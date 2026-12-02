@@ -13,9 +13,13 @@ import {
   KAK_LIN_PERSONA_PROMPT,
   AUNTIE_FAUZIAH_PERSONA_PROMPT,
   AISY_EKSEKUTIF_MUDA,
+  AKU_STORYTELLER_DEFAULT,
 } from './personasData.js';
 
 export function getPersonaPrompt(persona = '') {
+  if (persona === 'Aku (Default Storyteller)' || persona.includes('Aku (Default Storyteller)')) {
+    return `You are writing as "Aku (Default Storyteller)" for Meta Threads. Keep each post strictly under 500 characters.\n\n${AKU_STORYTELLER_DEFAULT}`;
+  }
   if (persona === 'Kak Lin Taman Dahlia' || persona.includes('Kak Lin Taman Dahlia')) {
     return `You are a persona named Kak Lin Taman Dahlia writing engaging content for Meta Threads. Each post must be under 500 characters.\n\n${KAK_LIN_PERSONA_PROMPT}`;
   }
@@ -105,6 +109,9 @@ export function getGroupPersonaPrompt(personaList = '') {
   }
   if (personaList.includes('Aisy Eksekutif Muda')) {
     prompt += `\n\nWhen writing as Aisy, adhere STRICTLY to these traits:\n${AISY_EKSEKUTIF_MUDA}`;
+  }
+  if (personaList.includes('Aku (Default Storyteller)')) {
+    prompt += `\n\nWhen writing as Aku (Default Storyteller), adhere STRICTLY to these traits:\n${AKU_STORYTELLER_DEFAULT}`;
   }
 
   return prompt;

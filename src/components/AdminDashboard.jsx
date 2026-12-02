@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bot,
@@ -66,7 +66,7 @@ import {
   PLATFORM_LIST,
 } from '../utils/format';
 import { computeMultiPlatformReliability } from './ReliabilityMeter';
-import { generateSmartSearchTags, parseTagList } from '../utils/autoTags';
+import { generateSmartSearchTags, inferCategorySlug, parseTagList } from '../utils/autoTags';
 
 const EMPTY_FORM = {
   code: '',
@@ -152,6 +152,10 @@ export function AdminDashboard({
   const [syncingChromeOne, setSyncingChromeOne] = useState('');
   const [platformMetaStatus, setPlatformMetaStatus] = useState({});
   const [tagsManuallyEdited, setTagsManuallyEdited] = useState(false);
+  const [categoryManuallySelected, setCategoryManuallySelected] = useState(false);
+  const [addMode, setAddMode] = useState('choose'); // 'choose' | 'manual' | 'chrome'
+  const [quickChromeUrl, setQuickChromeUrl] = useState('');
+  const [quickChromePlatform, setQuickChromePlatform] = useState('shopee');
   const [statusBanner, setStatusBanner] = useState(null);
 
   // Import / Export
@@ -175,6 +179,7 @@ export function AdminDashboard({
   const [chromeHeadless, setChromeHeadless] = useState(false);
   const [chromeAutoClose, setChromeAutoClose] = useState(true);
   const [chromeJob, setChromeJob] = useState(null);
+  const chromeSyncSectionRef = useRef(null);
 
   // SQLite Catalog Pagination & Smart Search
   const CATALOG_PAGE_SIZE = 10;
@@ -337,7 +342,11 @@ export function AdminDashboard({
 
   function openNewForm() {
     setEditingProduct(null);
+    setAddMode('choose');
+    setQuickChromeUrl('');
+    setQuickChromePlatform('shopee');
     setTagsManuallyEdited(false);
+    setCategoryManuallySelected(false);
     const initialTags = generateSmartSearchTags({
       categorySlug: EMPTY_FORM.category_slug,
       categoryName:
@@ -354,6 +363,7 @@ export function AdminDashboard({
 
   function openEditForm(prod) {
     setEditingProduct(prod);
+    setAddMode('manual');
     const activeIds = PLATFORM_LIST.filter(
       (pl) => String(prod[`${pl.id}_url`] || '').trim().length > 0
     ).map((pl) => pl.id);
@@ -363,6 +373,7 @@ export function AdminDashboard({
 
     const existingTagCount = parseTagList(prod.tags || '').length;
     setTagsManuallyEdited(existingTagCount >= 5);
+    setCategoryManuallySelected(true);
     const catSlug = prod.category_slug || 'tech';
     const catName = categories.find((c) => c.slug === catSlug)?.name || catSlug;
     const resolvedTags =
@@ -431,8 +442,16 @@ export function AdminDashboard({
     });
   }
 
-  async function handleChromeSyncOne(platform) {
-    const url = String(form[`${platform}_url`] || '').trim();
+  function detectPlatformFromUrl(rawUrl) {
+    const lower = String(rawUrl || '').toLowerCase();
+    if (lower.includes('tiktok.')) return 'tiktok';
+    if (lower.includes('lazada.')) return 'lazada';
+    if (lower.includes('pinduoduo.') || lower.includes('yangkeduo.')) return 'pinduoduo';
+    return 'shopee';
+  }
+
+  async function handleChromeSyncOne(platform, overrideUrl = null, onSynced = null) {
+    const url = String(overrideUrl ?? form[`${platform}_url`] ?? '').trim();
     if (!url || !/^https?:\/\//i.test(url)) {
       setPlatformMetaStatus((prev) => ({
         ...prev,
@@ -453,6 +472,19 @@ export function AdminDashboard({
         headless: chromeHeadless,
       });
       const meta = res.data || {};
+      const shouldAutoCategory = !editingProduct && !categoryManuallySelected;
+      const detectedCategorySlug = shouldAutoCategory
+        ? inferCategorySlug({
+            title: form.title || meta.title || '',
+            description: form.description || '',
+            sourceCategory: meta.categoryHint || '',
+            categories,
+            fallback: form.category_slug || 'tech',
+          })
+        : form.category_slug;
+      const detectedCategoryName =
+        categories.find((c) => c.slug === detectedCategorySlug)?.name || detectedCategorySlug;
+
       setForm((prev) => {
         const stillHasImg =
           Boolean(String(prev.image_url || '').trim()) && prev.image_url !== '/icons/icon-512.svg';
@@ -464,14 +496,23 @@ export function AdminDashboard({
             : prev.purchase_count;
 
         const nextTitle = prev.title || meta.title || '';
+        const nextCategorySlug = shouldAutoCategory
+          ? inferCategorySlug({
+              title: nextTitle,
+              description: prev.description,
+              sourceCategory: meta.categoryHint || '',
+              categories,
+              fallback: prev.category_slug || 'tech',
+            })
+          : prev.category_slug;
         const catName =
-          categories.find((c) => c.slug === prev.category_slug)?.name || prev.category_slug;
+          categories.find((c) => c.slug === nextCategorySlug)?.name || nextCategorySlug;
         const nextTags =
           !tagsManuallyEdited || parseTagList(prev.tags).length < 5
             ? generateSmartSearchTags({
                 title: nextTitle,
                 description: prev.description,
-                categorySlug: prev.category_slug,
+                categorySlug: nextCategorySlug,
                 categoryName: catName,
                 existingTags: tagsManuallyEdited ? prev.tags : '',
                 minTags: 5,
@@ -481,8 +522,10 @@ export function AdminDashboard({
         return {
           ...prev,
           title: nextTitle,
+          category_slug: nextCategorySlug,
           tags: nextTags,
           purchase_count: nextPurchaseCount,
+          [`${platform}_url`]: url,
           ...(!stillHasImg && meta.imageUrl ? { image_url: meta.imageUrl } : {}),
           ...(!stillHasImg && Array.isArray(meta.galleryImages) && meta.galleryImages.length > 0
             ? { gallery_images: meta.galleryImages }
@@ -501,6 +544,9 @@ export function AdminDashboard({
       if (meta.price !== null) parts.push(`RM ${Number(meta.price).toFixed(2)}`);
       if (meta.rating !== null) parts.push(`★ ${Number(meta.rating).toFixed(1)}`);
       if (meta.soldCount) parts.push(`${Number(meta.soldCount).toLocaleString()} sold`);
+      if (shouldAutoCategory && detectedCategoryName) {
+        parts.push(`Category: ${detectedCategoryName}`);
+      }
       if (hasExistingImage) {
         parts.push('existing image kept');
       } else if (meta.imageUrl) {
@@ -524,6 +570,7 @@ export function AdminDashboard({
           },
         }));
       }
+      onSynced?.(meta);
     } catch (err) {
       if (err?.status === 401) {
         handleApiError(err);
@@ -538,18 +585,82 @@ export function AdminDashboard({
     }
   }
 
+  function getFormImageList(targetForm = form) {
+    const out = [];
+    const seen = new Set();
+    const push = (raw) => {
+      const clean = String(raw || '').trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      out.push(clean);
+    };
+    push(targetForm.image_url);
+    if (Array.isArray(targetForm.gallery_images)) {
+      for (const img of targetForm.gallery_images) push(img);
+    }
+    return out.slice(0, 12);
+  }
+
+  function handleRemoveFormImage(targetUrl) {
+    setForm((prev) => {
+      const remaining = getFormImageList(prev).filter((u) => u !== targetUrl);
+      return {
+        ...prev,
+        image_url: remaining[0] || '',
+        gallery_images: remaining,
+      };
+    });
+    setStatusBanner({ type: 'success', text: 'Image removed from form. Click Save Product to apply changes.' });
+  }
+
+  function handleSetMainFormImage(targetUrl) {
+    setForm((prev) => {
+      const others = getFormImageList(prev).filter((u) => u !== targetUrl);
+      const nextList = [targetUrl, ...others];
+      return {
+        ...prev,
+        image_url: targetUrl,
+        gallery_images: nextList,
+      };
+    });
+  }
+
   async function handleImageUpload(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
     setUploadingImage(true);
     setStatusBanner(null);
     try {
-      const res = await uploadProductImage(file);
-      setForm((prev) => ({ ...prev, image_url: res.url }));
-      setStatusBanner({ type: 'success', text: `Image "${file.name}" uploaded successfully.` });
+      const uploadedUrls = [];
+      for (const file of files.slice(0, 12)) {
+        const res = await uploadProductImage(file);
+        if (res?.url) uploadedUrls.push(res.url);
+      }
+      if (uploadedUrls.length > 0) {
+        setForm((prev) => {
+          const existing = getFormImageList(prev);
+          const merged = [...existing];
+          for (const u of uploadedUrls) {
+            if (!merged.includes(u) && merged.length < 12) merged.push(u);
+          }
+          return {
+            ...prev,
+            image_url: merged[0] || '',
+            gallery_images: merged,
+          };
+        });
+        setStatusBanner({
+          type: 'success',
+          text:
+            uploadedUrls.length === 1
+              ? `Image "${files[0].name}" added successfully.`
+              : `${uploadedUrls.length} images added successfully.`,
+        });
+      }
     } catch (err) {
       handleApiError(err);
     } finally {
+      e.target.value = '';
       setUploadingImage(false);
     }
   }
@@ -1384,6 +1495,24 @@ export function AdminDashboard({
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  setShowChromeSync((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setTimeout(
+                        () => chromeSyncSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+                        60
+                      );
+                    }
+                    return next;
+                  });
+                }}
+                className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[#FFF0E6] px-3.5 py-2.5 text-xs font-bold text-[#C85A21] transition hover:bg-[#FFE4D1] sm:hidden"
+              >
+                <Globe className="h-3.5 w-3.5" /> Chrome Sync
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowImport((s) => !s)}
                 className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[#1E1D1B] px-3.5 py-2.5 text-xs font-bold text-white transition hover:bg-black sm:px-4"
               >
@@ -1399,7 +1528,7 @@ export function AdminDashboard({
               <button
                 type="button"
                 onClick={handleExportCsv}
-                className="inline-flex items-center justify-center gap-1.5 rounded-full border border-[#EFE9E0] bg-white px-3.5 py-2 text-xs font-bold text-[#1D1C1A] transition hover:bg-[#FAF7F2] sm:py-2.5"
+                className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-full border border-[#EFE9E0] bg-white px-3.5 py-2 text-xs font-bold text-[#1D1C1A] transition hover:bg-[#FAF7F2] sm:col-span-1 sm:py-2.5"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" /> Export CSV
               </button>
@@ -1420,7 +1549,18 @@ export function AdminDashboard({
             syncingAll={syncingAll}
             onOpenNewProduct={openNewForm}
             onSyncAllPrices={handleSyncAllPrices}
-            onToggleChromeSync={() => setShowChromeSync((s) => !s)}
+            onToggleChromeSync={() =>
+              setShowChromeSync((prev) => {
+                const next = !prev;
+                if (next) {
+                  setTimeout(
+                    () => chromeSyncSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+                    60
+                  );
+                }
+                return next;
+              })
+            }
             onOpenEditProduct={openEditForm}
             onNavigateMenu={(menu) => {
               setAdminMenu(menu);
@@ -1525,7 +1665,10 @@ export function AdminDashboard({
         <>
           {/* Real Chrome Bulk Sync Drawer */}
           {showChromeSync && (
-            <section className="rounded-[28px] bg-white p-5 shadow-sm">
+            <section
+              ref={chromeSyncSectionRef}
+              className="rounded-[24px] bg-white p-4 shadow-sm sm:rounded-[28px] sm:p-5"
+            >
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="flex items-center gap-2 text-sm font-extrabold text-[#1D1C1A]">
@@ -1849,19 +1992,288 @@ export function AdminDashboard({
             </section>
           )}
 
-          {/* Product Add / Edit Form */}
+          {/* Product Add / Edit Modal Dialog Box */}
           {showForm && (
-            <section className="rounded-[28px] bg-white p-5 shadow-md">
-              <div className="mb-4 flex items-center justify-between">
-                <h3 className="text-base font-extrabold text-[#1D1C1A]">
-                  {editingProduct ? `Edit ${editingProduct.code}` : 'Add New Product'}
-                </h3>
-                <button type="button" onClick={() => setShowForm(false)}>
-                  <X className="h-5 w-5 text-[#8C837A]" />
-                </button>
-              </div>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="product-dialog-title"
+              className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 backdrop-blur-[2px] sm:items-center sm:p-5"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !saving && !syncingChromeOne) {
+                  setShowForm(false);
+                }
+              }}
+            >
+              <div
+                className={`animate-sheet-up flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-[#EFE9E0] bg-white shadow-2xl sm:rounded-[28px] ${
+                  addMode === 'choose'
+                    ? 'sm:max-w-2xl'
+                    : addMode === 'chrome'
+                      ? 'sm:max-w-xl'
+                      : 'sm:max-w-4xl'
+                }`}
+              >
+                {/* Modal Dialog Header */}
+                <div className="flex items-center justify-between gap-2.5 border-b border-[#EFE9E0] px-4 py-3.5 sm:px-6 sm:py-4">
+                  <div className="flex items-center gap-2.5">
+                    {!editingProduct && addMode !== 'choose' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStatusBanner(null);
+                          setAddMode('choose');
+                        }}
+                        aria-label="Back to add method selection"
+                        className="inline-flex items-center gap-1 rounded-full bg-[#FAF7F2] px-2.5 py-1 text-[11px] font-bold text-[#6E655D] transition hover:bg-[#EFE9E0] hover:text-[#1D1C1A]"
+                      >
+                        <ArrowLeft className="h-3.5 w-3.5" /> Back
+                      </button>
+                    )}
+                    <div>
+                      <h3 id="product-dialog-title" className="text-base font-extrabold text-[#1D1C1A]">
+                        {editingProduct
+                          ? `Edit ${editingProduct.code}`
+                          : addMode === 'choose'
+                            ? 'Add New Product'
+                            : addMode === 'chrome'
+                              ? 'Add Product via Chrome Sync'
+                              : 'Add Product Manually'}
+                      </h3>
+                      {!editingProduct && addMode === 'choose' && (
+                        <p className="mt-0.5 text-xs text-[#8C837A]">
+                          Choose how you would like to add this product deal to your catalog.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close product dialog"
+                    disabled={saving}
+                    onClick={() => setShowForm(false)}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#FAF7F2] text-[#6E655D] transition hover:bg-[#EFE9E0] hover:text-[#1D1C1A]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
 
-              <form onSubmit={handleSaveProduct} className="space-y-3.5">
+                {/* Modal Dialog Body */}
+                <div className="overflow-y-auto px-4 py-3.5 sm:px-6 sm:py-5">
+                  {statusBanner && (
+                    <div className="mb-3">
+                      <StatusBanner banner={statusBanner} onDismiss={() => setStatusBanner(null)} />
+                    </div>
+                  )}
+
+                  {/* STEP 1: Mode Selector (Add Manually vs Use Chrome Sync) */}
+                  {addMode === 'choose' && !editingProduct && (
+                    <div className="space-y-3.5 sm:space-y-4">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-3.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStatusBanner(null);
+                            setPlatformMetaStatus({});
+                            setAddMode('chrome');
+                          }}
+                          className="group relative flex flex-col justify-between rounded-[22px] border-2 border-[#F58C56]/40 bg-gradient-to-br from-[#FFF9F4] to-[#FFF1E6] p-4 text-left transition hover:border-[#F58C56] hover:shadow-md sm:rounded-[24px] sm:p-5"
+                        >
+                          <div>
+                            <div className="mb-3 flex items-center justify-between gap-2">
+                              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#F58C56] text-white shadow-sm">
+                                <Globe className="h-5 w-5" />
+                              </div>
+                              <span className="rounded-full bg-white px-2.5 py-0.5 text-[10px] font-extrabold text-[#C85A21] shadow-sm">
+                                Recommended
+                              </span>
+                            </div>
+                            <h4 className="text-sm font-extrabold text-[#1D1C1A]">
+                              Use Chrome Sync
+                            </h4>
+                            <p className="mt-1.5 text-xs leading-relaxed text-[#6E655D]">
+                              Paste a Shopee, Lazada, TikTok, or Pinduoduo link and let Chrome
+                              automatically extract title, price, rating, sold count, category, tags,
+                              and all HD images.
+                            </p>
+                          </div>
+                          <div className="mt-4 inline-flex items-center gap-1.5 text-xs font-extrabold text-[#C85A21] group-hover:translate-x-0.5 transition">
+                            Continue with Chrome Sync <ChevronRight className="h-4 w-4" />
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStatusBanner(null);
+                            setAddMode('manual');
+                          }}
+                          className="group flex flex-col justify-between rounded-[22px] border border-[#E7E0D6] bg-[#FAF7F2] p-4 text-left transition hover:border-[#1E1D1B] hover:bg-white hover:shadow-md sm:rounded-[24px] sm:p-5"
+                        >
+                          <div>
+                            <div className="mb-3 flex items-center justify-between gap-2">
+                              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#1E1D1B] text-white shadow-sm">
+                                <Pencil className="h-5 w-5" />
+                              </div>
+                              <span className="rounded-full bg-white px-2.5 py-0.5 text-[10px] font-bold text-[#6E655D]">
+                                Full Control
+                              </span>
+                            </div>
+                            <h4 className="text-sm font-extrabold text-[#1D1C1A]">Add Manually</h4>
+                            <p className="mt-1.5 text-xs leading-relaxed text-[#6E655D]">
+                              Enter product title, category, upload your own photos, and attach 1 to
+                              4 store links &amp; prices directly.
+                            </p>
+                          </div>
+                          <div className="mt-4 inline-flex items-center gap-1.5 text-xs font-extrabold text-[#1D1C1A] group-hover:translate-x-0.5 transition">
+                            Open Manual Form <ChevronRight className="h-4 w-4" />
+                          </div>
+                        </button>
+                      </div>
+
+                      <div className="flex justify-end pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowForm(false)}
+                          className="w-full rounded-2xl bg-[#EFE9E0] px-4 py-2.5 text-xs font-bold text-[#6E655D] hover:bg-[#E5DDD2] sm:w-auto sm:py-2"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 2A: Chrome Sync Quick Entry Flow */}
+                  {addMode === 'chrome' && !editingProduct && (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#FAF7F2] px-3.5 py-2.5">
+                        <div className="text-[11px] font-bold text-[#6E655D]">
+                          Browser Mode:{' '}
+                          <span className="font-extrabold text-[#1D1C1A]">
+                            {chromeHeadless
+                              ? 'Headless (Background)'
+                              : 'Open Browser (Default)'}
+                          </span>
+                        </div>
+                        <div
+                          className="inline-flex rounded-xl bg-white p-0.5 shadow-sm"
+                          role="group"
+                          aria-label="Chrome Sync browser mode"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setChromeHeadless(false)}
+                            aria-pressed={!chromeHeadless}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                              !chromeHeadless
+                                ? 'bg-[#1E1D1B] text-white shadow-sm'
+                                : 'text-[#6E655D] hover:text-[#1D1C1A]'
+                            }`}
+                          >
+                            Open Browser
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setChromeHeadless(true)}
+                            aria-pressed={chromeHeadless}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                              chromeHeadless
+                                ? 'bg-[#F58C56] text-white shadow-sm'
+                                : 'text-[#6E655D] hover:text-[#1D1C1A]'
+                            }`}
+                          >
+                            Headless
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="mb-1.5 block text-xs font-bold text-[#1D1C1A]">
+                          Select Storefront &amp; Paste Product Link *
+                        </label>
+                        <div className="mb-2 flex flex-wrap gap-1.5">
+                          {PLATFORM_LIST.map((pl) => {
+                            const selected = quickChromePlatform === pl.id;
+                            return (
+                              <button
+                                key={pl.id}
+                                type="button"
+                                onClick={() => setQuickChromePlatform(pl.id)}
+                                className={`rounded-full px-3 py-1 text-[11px] font-bold transition ${
+                                  selected
+                                    ? 'bg-[#1E1D1B] text-white'
+                                    : 'bg-[#FAF7F2] text-[#6E655D] hover:bg-[#FFF0E6]'
+                                }`}
+                              >
+                                {pl.shortName}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <input
+                          type="url"
+                          autoFocus
+                          value={quickChromeUrl}
+                          onChange={(e) => {
+                            const nextUrl = e.target.value;
+                            setQuickChromeUrl(nextUrl);
+                            if (/^https?:\/\//i.test(nextUrl.trim())) {
+                              setQuickChromePlatform(detectPlatformFromUrl(nextUrl));
+                            }
+                          }}
+                          placeholder="Paste https://s.shopee.com.my/... or https://s.lazada.com.my/..."
+                          className="w-full rounded-2xl border border-[#E7E0D6] bg-[#FAF7F2] px-3.5 py-2.5 text-sm font-semibold focus:border-[#F58C56] focus:bg-white focus:outline-none"
+                        />
+                        <p className="mt-1.5 text-[11px] text-[#8C837A]">
+                          Once synced, you can review the extracted title, category, images &amp; add
+                          more store links before saving.
+                        </p>
+                      </div>
+
+                      {platformMetaStatus[quickChromePlatform] && (
+                        <StatusBanner banner={platformMetaStatus[quickChromePlatform]} />
+                      )}
+
+                      <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:items-center sm:justify-between">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (quickChromeUrl.trim()) {
+                              setEnabledPlatforms([quickChromePlatform]);
+                              setForm((prev) => ({
+                                ...prev,
+                                [`${quickChromePlatform}_url`]: quickChromeUrl.trim(),
+                              }));
+                            }
+                            setAddMode('manual');
+                          }}
+                          className="w-full rounded-2xl bg-[#FAF7F2] px-3.5 py-2.5 text-xs font-bold text-[#6E655D] hover:bg-[#EFE9E0] sm:w-auto"
+                        >
+                          Switch to Manual Form
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(syncingChromeOne)}
+                          onClick={() =>
+                            handleChromeSyncOne(quickChromePlatform, quickChromeUrl, () => {
+                              setEnabledPlatforms([quickChromePlatform]);
+                              setAddMode('manual');
+                            })
+                          }
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl bg-[#F58C56] px-5 py-3 text-xs font-extrabold text-white shadow-sm transition hover:bg-[#e57c45] disabled:opacity-60 sm:w-auto sm:py-2.5"
+                        >
+                          <Globe className="h-4 w-4" />
+                          {syncingChromeOne
+                            ? 'Syncing in Chrome...'
+                            : 'Fetch Product via Chrome Sync'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 2B: Full Product Form (Manual Entry, Edit, or Review after Chrome Sync) */}
+                  {addMode === 'manual' && (
+                    <form onSubmit={handleSaveProduct} className="space-y-3.5">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div>
                     <label className="mb-1 block text-[11px] font-bold text-[#78716C]">
@@ -1884,7 +2296,20 @@ export function AdminDashboard({
                       onChange={(e) => {
                         const nextTitle = e.target.value;
                         setForm((prev) => {
-                          const next = { ...prev, title: nextTitle };
+                          const nextCategorySlug =
+                            !editingProduct && !categoryManuallySelected
+                              ? inferCategorySlug({
+                                  title: nextTitle,
+                                  description: prev.description,
+                                  categories,
+                                  fallback: prev.category_slug || 'tech',
+                                })
+                              : prev.category_slug;
+                          const next = {
+                            ...prev,
+                            title: nextTitle,
+                            category_slug: nextCategorySlug,
+                          };
                           return { ...next, tags: autoTagsForForm(next) };
                         });
                       }}
@@ -1903,6 +2328,7 @@ export function AdminDashboard({
                       categories={categories}
                       value={form.category_slug}
                       onChange={(nextSlug) => {
+                        setCategoryManuallySelected(true);
                         setForm((prev) => {
                           const next = { ...prev, category_slug: nextSlug };
                           return { ...next, tags: autoTagsForForm(next) };
@@ -1972,47 +2398,111 @@ export function AdminDashboard({
                   />
                 </div>
 
-                {/* File Upload ONLY for Product Image */}
+                {/* File Upload ONLY for Product Images & Gallery */}
                 <div>
-                  <label className="mb-1.5 block text-[11px] font-bold text-[#78716C]">
-                    Product Image * (Select image file to upload)
-                  </label>
-                  <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-dashed border-[#D6CEC3] bg-[#FAF7F2] p-3">
-                    {form.image_url ? (
-                      <img
-                        src={form.image_url}
-                        alt="Uploaded preview"
-                        className="h-16 w-16 shrink-0 rounded-xl object-cover shadow-sm"
-                      />
-                    ) : (
-                      <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl bg-white text-[#A39A91]">
-                        <ImagePlus className="h-6 w-6" />
-                      </div>
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-[11px] font-bold text-[#78716C]">
+                      Product Images * ({getFormImageList().length}/12 — add or delete images)
+                    </label>
+                    {getFormImageList().length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({ ...prev, image_url: '', gallery_images: [] }))
+                        }
+                        className="text-[11px] font-bold text-rose-600 hover:underline"
+                      >
+                        Remove All Images
+                      </button>
                     )}
+                  </div>
+                  <div className="space-y-3 rounded-2xl border border-dashed border-[#D6CEC3] bg-[#FAF7F2] p-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      {form.image_url ? (
+                        <img
+                          src={form.image_url}
+                          alt="Uploaded preview"
+                          className="h-16 w-16 shrink-0 rounded-xl object-cover shadow-sm"
+                        />
+                      ) : (
+                        <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl bg-white text-[#A39A91]">
+                          <ImagePlus className="h-6 w-6" />
+                        </div>
+                      )}
 
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-bold text-[#1D1C1A]">
-                        {form.image_url ? 'Image uploaded and ready' : 'No image file selected'}
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-bold text-[#1D1C1A]">
+                          {getFormImageList().length > 0
+                            ? `${getFormImageList().length} image(s) attached (Main cover shown left)`
+                            : 'No image file selected'}
+                        </div>
+                        <div className="truncate text-[11px] text-[#8C837A]">
+                          PNG, JPG, WEBP or GIF (max 5MB each, select 1 or multiple files)
+                        </div>
                       </div>
-                      <div className="truncate text-[11px] text-[#8C837A]">
-                        PNG, JPG, WEBP or GIF (max 5MB)
-                      </div>
+
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#1E1D1B] px-4 py-2.5 text-xs font-bold text-white transition hover:bg-black">
+                        <Upload className="h-3.5 w-3.5" />
+                        {uploadingImage
+                          ? 'Uploading...'
+                          : getFormImageList().length > 0
+                            ? 'Add Images'
+                            : 'Select Image File'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          onChange={handleImageUpload}
+                          className="hidden"
+                        />
+                      </label>
                     </div>
 
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#1E1D1B] px-4 py-2.5 text-xs font-bold text-white transition hover:bg-black">
-                      <Upload className="h-3.5 w-3.5" />
-                      {uploadingImage
-                        ? 'Uploading...'
-                        : form.image_url
-                          ? 'Change File'
-                          : 'Select Image File'}
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={handleImageUpload}
-                        className="hidden"
-                      />
-                    </label>
+                    {getFormImageList().length > 0 && (
+                      <div className="grid grid-cols-3 gap-2.5 pt-1 sm:grid-cols-6">
+                        {getFormImageList().map((imgUrl, idx) => {
+                          const isMain = idx === 0;
+                          return (
+                            <div
+                              key={`${imgUrl}-${idx}`}
+                              className={`relative overflow-hidden rounded-xl border bg-white p-1 shadow-sm ${
+                                isMain ? 'border-[#F58C56] ring-1 ring-[#F58C56]/40' : 'border-[#E7E0D6]'
+                              }`}
+                            >
+                              <img
+                                src={imgUrl}
+                                alt={`Product media ${idx + 1}`}
+                                className="h-20 w-full rounded-lg object-cover"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveFormImage(imgUrl)}
+                                aria-label={`Delete product image ${idx + 1}`}
+                                title="Delete this image"
+                                className="absolute right-1.5 top-1.5 inline-flex h-6 w-6 items-center justify-center rounded-full bg-rose-600 text-white shadow hover:bg-rose-700"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                              <div className="mt-1 flex items-center justify-center">
+                                {isMain ? (
+                                  <span className="rounded-full bg-[#FFF0E6] px-2 py-0.5 text-[10px] font-extrabold text-[#C85A21]">
+                                    Main Cover
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSetMainFormImage(imgUrl)}
+                                    className="rounded-full bg-[#FAF7F2] px-2 py-0.5 text-[10px] font-bold text-[#57534E] hover:bg-[#FFF0E6] hover:text-[#C85A21]"
+                                  >
+                                    Set Main
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -2045,6 +2535,47 @@ export function AdminDashboard({
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white px-3 py-2">
+                    <div className="text-[11px] font-bold text-[#6E655D]">
+                      Chrome Sync Browser:{' '}
+                      <span className="font-extrabold text-[#1D1C1A]">
+                        {chromeHeadless
+                          ? 'Headless (Background — close open Real Chrome first)'
+                          : 'Open Browser (Default — opens visible Chrome window)'}
+                      </span>
+                    </div>
+                    <div
+                      className="inline-flex rounded-xl bg-[#FAF7F2] p-0.5"
+                      role="group"
+                      aria-label="Chrome Sync browser mode"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setChromeHeadless(false)}
+                        aria-pressed={!chromeHeadless}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                          !chromeHeadless
+                            ? 'bg-[#1E1D1B] text-white shadow-sm'
+                            : 'text-[#6E655D] hover:text-[#1D1C1A]'
+                        }`}
+                      >
+                        Open Browser
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setChromeHeadless(true)}
+                        aria-pressed={chromeHeadless}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                          chromeHeadless
+                            ? 'bg-[#F58C56] text-white shadow-sm'
+                            : 'text-[#6E655D] hover:text-[#1D1C1A]'
+                        }`}
+                      >
+                        Headless
+                      </button>
                     </div>
                   </div>
 
@@ -2166,7 +2697,7 @@ export function AdminDashboard({
                   </label>
                 </div>
 
-                <div className="flex justify-end gap-2 pt-2">
+                <div className="grid grid-cols-2 gap-2 pt-2 sm:flex sm:justify-end">
                   <button
                     type="button"
                     onClick={() => setShowForm(false)}
@@ -2177,14 +2708,17 @@ export function AdminDashboard({
                   <button
                     type="submit"
                     disabled={saving || uploadingImage}
-                    className="inline-flex items-center gap-1.5 rounded-2xl bg-[#1E1D1B] px-5 py-2.5 text-xs font-bold text-white disabled:opacity-60"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-2xl bg-[#1E1D1B] px-5 py-2.5 text-xs font-bold text-white disabled:opacity-60"
                   >
                     <Check className="h-4 w-4" />
                     {saving ? 'Saving...' : 'Save Product'}
                   </button>
                 </div>
               </form>
-            </section>
+                  )}
+                </div>
+              </div>
+            </div>
           )}
 
           {/* Products Table / List with Smart Search + 10/page Pagination */}

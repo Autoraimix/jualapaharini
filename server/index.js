@@ -15,7 +15,7 @@ import { seedIfEmpty } from './seed.js';
 import { fetchProductMetadata } from './priceFetcher.js';
 import { queryProducts } from './search.js';
 import { createMarketingRouter } from './routes/marketing.js';
-import { generateSmartSearchTags, parseTagList } from '../src/utils/autoTags.js';
+import { generateSmartSearchTags, inferCategorySlug, parseTagList } from '../src/utils/autoTags.js';
 import { processThreadsQueue } from './ai/threadsQueue.js';
 import { processReplyQueue } from './ai/threadsReplies.js';
 import { generateDailyAutoPosts } from './ai/autoPost.js';
@@ -920,7 +920,14 @@ function normalizeUrlBase(raw) {
   }
 }
 
-function upsertChromeExtractedProduct({ url, platform, data, categorySlug }) {
+function upsertChromeExtractedProduct({
+  url,
+  platform,
+  data,
+  categorySlug,
+  forceCategory = false,
+  targetProductId = null,
+}) {
   const pl = PLATFORMS.includes(platform) ? platform : 'shopee';
   const finalUrl = data?.finalUrl || url;
   const targetClean = String(url || '').trim();
@@ -928,16 +935,22 @@ function upsertChromeExtractedProduct({ url, platform, data, categorySlug }) {
   const finalBase = normalizeUrlBase(finalUrl);
 
   const allProducts = db.prepare('SELECT * FROM products').all();
-  const existing = allProducts.find((prod) => {
-    const stored = String(prod[`${pl}_url`] || '').trim();
-    if (!stored) return false;
-    const storedBase = normalizeUrlBase(stored);
-    return (
-      stored === targetClean ||
-      storedBase === targetBase ||
-      (finalBase && storedBase === finalBase)
-    );
-  });
+  const existing = targetProductId
+    ? allProducts.find((prod) => Number(prod.id) === Number(targetProductId))
+    : allProducts.find((prod) => {
+        const stored = String(prod[`${pl}_url`] || '').trim();
+        if (!stored) return false;
+        const storedBase = normalizeUrlBase(stored);
+        return (
+          stored === targetClean ||
+          storedBase === targetBase ||
+          (finalBase && storedBase === finalBase)
+        );
+      });
+
+  if (targetProductId && !existing) {
+    return { action: 'not_found', product: null };
+  }
 
   const localImages = Array.isArray(data?.localImages)
     ? data.localImages.filter(Boolean)
@@ -945,7 +958,7 @@ function upsertChromeExtractedProduct({ url, platform, data, categorySlug }) {
       ? data.images.filter(Boolean)
       : [];
   const heroImage = localImages[0] || existing?.image_url || '/icons/icon-512.svg';
-  const galleryJson = JSON.stringify(localImages.slice(0, 8));
+  const galleryJson = JSON.stringify(localImages.slice(0, 12));
 
   const parsedPrice =
     typeof data?.price === 'number' && Number.isFinite(data.price) && data.price > 0
@@ -960,13 +973,15 @@ function upsertChromeExtractedProduct({ url, platform, data, categorySlug }) {
       ? Math.round(data.soldCount)
       : null;
   const extractedTitle = String(data?.title || '').trim();
+  const categoryHint = String(data?.categoryHint || '').trim();
 
   if (existing) {
+    const nextUrl = targetClean || existing[`${pl}_url`];
     const nextPrice = parsedPrice !== null ? parsedPrice : existing[`${pl}_price`];
     const nextStatus = parsedPrice !== null ? 'synced' : existing[`${pl}_price_status`];
-    const nextRating = parsedRating !== null ? parsedRating : existing[`${pl}_rating`];
-    const nextSold =
-      parsedSold !== null && parsedSold > 0 ? parsedSold : existing.purchase_count;
+    const nextRating =
+      parsedRating !== null ? parsedRating : existing[`${pl}_rating`] ?? 4.8;
+    const nextSold = Math.max(Number(existing.purchase_count || 0), Number(parsedSold || 0));
     const nextTitle = existing.title || extractedTitle || `Product ${existing.code}`;
     const hasExistingImg =
       Boolean(existing.image_url) && existing.image_url !== '/icons/icon-512.svg';
@@ -995,6 +1010,7 @@ function upsertChromeExtractedProduct({ url, platform, data, categorySlug }) {
        SET title = ?,
            image_url = ?,
            gallery_images = ?,
+           ${pl}_url = ?,
            ${pl}_price = ?,
            ${pl}_price_status = ?,
            ${pl}_rating = ?,
@@ -1007,6 +1023,7 @@ function upsertChromeExtractedProduct({ url, platform, data, categorySlug }) {
       nextTitle,
       nextImage,
       nextGallery,
+      nextUrl,
       nextPrice,
       nextStatus,
       nextRating,
@@ -1027,13 +1044,28 @@ function upsertChromeExtractedProduct({ url, platform, data, categorySlug }) {
   }
 
   const nextCode = getNextProductCode();
+  const inferredCategorySlug =
+    forceCategory && categorySlug && categorySlug !== 'auto'
+      ? categorySlug
+      : inferCategorySlug({
+          title: extractedTitle,
+          sourceCategory: categoryHint,
+          fallback: categorySlug && categorySlug !== 'auto' ? categorySlug : 'tech',
+        });
+  const autoTags = generateSmartSearchTags({
+    title: extractedTitle,
+    description: categoryHint,
+    categorySlug: inferredCategorySlug,
+    existingTags: pl,
+    minTags: 5,
+  });
   const payload = sanitizeProductInput(
     {
       code: nextCode,
       title: extractedTitle || `Imported ${pl.toUpperCase()} Item ${nextCode}`,
       description: '',
-      category_slug: categorySlug || 'tech',
-      tags: pl,
+      category_slug: inferredCategorySlug,
+      tags: autoTags,
       image_url: heroImage,
       gallery_images: localImages,
       [`${pl}_url`]: targetClean,
@@ -1163,9 +1195,42 @@ app.get('/api/admin/chrome/status', requireAdmin, async (_req, res) => {
   });
 });
 
+function spawnVisibleChrome(exe, startUrl = 'about:blank') {
+  fs.mkdirSync(CHROME_PROFILE_DIR, { recursive: true });
+  const chromeProc = spawn(
+    exe,
+    [
+      `--remote-debugging-port=${CHROME_CDP_PORT}`,
+      `--user-data-dir=${CHROME_PROFILE_DIR}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--new-window',
+      startUrl,
+    ],
+    { detached: true, stdio: 'ignore', windowsHide: false }
+  );
+  chromeProc.unref();
+  return chromeProc;
+}
+
 app.post('/api/admin/chrome/launch', requireAdmin, async (_req, res) => {
   const current = await getChromeCdpInfo();
   if (current.connected) {
+    try {
+      const tabsRes = await fetch(`http://127.0.0.1:${CHROME_CDP_PORT}/json/list`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      const tabs = tabsRes.ok ? await tabsRes.json() : [];
+      const hasPage = Array.isArray(tabs) && tabs.some((t) => t.type === 'page');
+      if (!hasPage) {
+        await fetch(`http://127.0.0.1:${CHROME_CDP_PORT}/json/new?https://shopee.com.my`, {
+          method: 'PUT',
+          signal: AbortSignal.timeout(1500),
+        }).catch(() => {});
+      }
+    } catch {
+      // Ignore CDP tab lookup fallback
+    }
     return res.json({
       ok: true,
       connected: true,
@@ -1181,18 +1246,7 @@ app.post('/api/admin/chrome/launch', requireAdmin, async (_req, res) => {
     });
   }
 
-  fs.mkdirSync(CHROME_PROFILE_DIR, { recursive: true });
-  const chromeProc = spawn(
-    exe,
-    [
-      `--remote-debugging-port=${CHROME_CDP_PORT}`,
-      `--user-data-dir=${CHROME_PROFILE_DIR}`,
-      '--no-first-run',
-      'https://shopee.com.my',
-    ],
-    { detached: true, stdio: 'ignore' }
-  );
-  chromeProc.unref();
+  spawnVisibleChrome(exe, 'https://shopee.com.my');
 
   for (let i = 0; i < 12; i++) {
     await new Promise((r) => setTimeout(r, 400));
@@ -1285,7 +1339,7 @@ app.post('/api/admin/chrome/sync-start', requireAdmin, async (req, res) => {
   }
 
   const headless = Boolean(req.body?.headless);
-  const cdp = await getChromeCdpInfo();
+  let cdp = await getChromeCdpInfo();
 
   if (headless) {
     if (cdp.connected) {
@@ -1295,10 +1349,25 @@ app.post('/api/admin/chrome/sync-start', requireAdmin, async (req, res) => {
       });
     }
   } else if (!cdp.connected) {
-    return res.status(400).json({
-      error:
-        'Real Chrome is not connected on port 9222 yet. Click "Open Real Chrome" first (or enable Headless mode).',
-    });
+    const exe = findChromeExecutable();
+    if (!exe) {
+      return res.status(400).json({
+        error:
+          'Google Chrome executable was not found. Open Real Chrome manually on port 9222 or enable Headless mode.',
+      });
+    }
+    spawnVisibleChrome(exe, 'about:blank');
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 400));
+      cdp = await getChromeCdpInfo();
+      if (cdp.connected) break;
+    }
+    if (!cdp.connected) {
+      return res.status(400).json({
+        error:
+          'Real Chrome is not connected on port 9222 yet. Click "Open Real Chrome" first (or enable Headless mode).',
+      });
+    }
   }
 
   const categorySlug = String(req.body?.categorySlug || 'tech').trim() || 'tech';
@@ -1469,18 +1538,7 @@ app.post('/api/admin/chrome/extract-one', requireAdmin, async (req, res) => {
         error: 'Google Chrome executable was not found. Open Real Chrome manually on port 9222.',
       });
     }
-    fs.mkdirSync(CHROME_PROFILE_DIR, { recursive: true });
-    const chromeProc = spawn(
-      exe,
-      [
-        `--remote-debugging-port=${CHROME_CDP_PORT}`,
-        `--user-data-dir=${CHROME_PROFILE_DIR}`,
-        '--no-first-run',
-        'about:blank',
-      ],
-      { detached: true, stdio: 'ignore' }
-    );
-    chromeProc.unref();
+    spawnVisibleChrome(exe, 'about:blank');
     for (let i = 0; i < 15; i++) {
       await new Promise((r) => setTimeout(r, 400));
       cdp = await getChromeCdpInfo();
@@ -1502,6 +1560,7 @@ app.post('/api/admin/chrome/extract-one', requireAdmin, async (req, res) => {
     JSON.stringify({
       urls: [url],
       delaySeconds: 0,
+      waitUserSeconds: 0,
       uploadsDir: skipImages ? null : UPLOADS_DIR,
       skipImages,
       headless,
@@ -1523,10 +1582,35 @@ app.post('/api/admin/chrome/extract-one', requireAdmin, async (req, res) => {
         }
       );
 
+      let settled = false;
       let resultEvent = null;
       let pausedEvent = null;
       let errorEvent = null;
       let stderrBuf = '';
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        resolve(payload);
+      };
+
+      const watchdog = setTimeout(() => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore kill failure
+        }
+        finish({
+          resultEvent: null,
+          pausedEvent: null,
+          errorEvent: {
+            error:
+              'Chrome Sync timed out after 45s. Check the Real Chrome window for any verification/CAPTCHA or login prompt, then try again.',
+          },
+          stderrBuf,
+        });
+      }, 45000);
 
       const rl = readline.createInterface({ input: child.stdout });
       rl.on('line', (line) => {
@@ -1543,7 +1627,7 @@ app.post('/api/admin/chrome/extract-one', requireAdmin, async (req, res) => {
         stderrBuf += c.toString();
       });
       child.on('close', () => {
-        resolve({ resultEvent, pausedEvent, errorEvent, stderrBuf });
+        finish({ resultEvent, pausedEvent, errorEvent, stderrBuf });
       });
     });
 
@@ -1573,6 +1657,7 @@ app.post('/api/admin/chrome/extract-one', requireAdmin, async (req, res) => {
       ok: true,
       data: {
         title: String(d.title || '').trim(),
+        categoryHint: String(d.categoryHint || '').trim(),
         price: d.price ?? null,
         rating: d.rating ?? null,
         soldCount: d.soldCount ?? null,
@@ -1589,6 +1674,128 @@ app.post('/api/admin/chrome/extract-one', requireAdmin, async (req, res) => {
       // Ignore cleanup
     }
   }
+});
+
+async function downloadExtensionImages(imageUrls = [], refererUrl = '') {
+  const cleaned = [...new Set((Array.isArray(imageUrls) ? imageUrls : []).map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 12);
+  if (cleaned.length === 0) return [];
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+  const results = [];
+  for (const rawUrl of cleaned) {
+    try {
+      const digest = crypto.createHash('sha1').update(rawUrl).digest('hex').slice(0, 12);
+      const existingFile = fs
+        .readdirSync(UPLOADS_DIR)
+        .find((name) => name.startsWith(`ext_${digest}.`));
+      if (existingFile) {
+        results.push(`/uploads/${existingFile}`);
+        continue;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const resp = await fetch(rawUrl, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            ...(refererUrl ? { Referer: refererUrl } : {}),
+          },
+        });
+        if (resp.ok) {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (buf.length > 512) {
+            const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+            const ext = ctype.includes('webp')
+              ? '.webp'
+              : ctype.includes('png')
+                ? '.png'
+                : '.jpg';
+            const filename = `ext_${digest}${ext}`;
+            fs.writeFileSync(path.join(UPLOADS_DIR, filename), buf);
+            results.push(`/uploads/${filename}`);
+            continue;
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Fall back to remote URL when direct download fails
+    }
+    results.push(rawUrl);
+  }
+  return results;
+}
+
+app.post('/api/admin/chrome-extension/import', requireAdmin, async (req, res) => {
+  const body = req.body || {};
+  const url = String(body.url || '').trim();
+  if (!/^https?:\/\//i.test(url)) {
+    return res.status(400).json({ error: 'A valid http/https product URL is required.' });
+  }
+
+  const finalUrl = String(body.finalUrl || url).trim();
+  const title = String(body.title || '').trim();
+  const rawPlatform = String(body.platform || '').toLowerCase();
+  const platform = PLATFORMS.includes(rawPlatform)
+    ? rawPlatform
+    : finalUrl.toLowerCase().includes('tiktok.')
+      ? 'tiktok'
+      : finalUrl.toLowerCase().includes('lazada.')
+        ? 'lazada'
+        : finalUrl.toLowerCase().includes('pinduoduo.') || finalUrl.toLowerCase().includes('yangkeduo.')
+          ? 'pinduoduo'
+          : 'shopee';
+
+  const rawImages = Array.isArray(body.images) ? body.images : [];
+  const localImages = await downloadExtensionImages(rawImages, finalUrl);
+
+  const requestedCat = String(body.categorySlug || 'auto').trim();
+  const forceCategory = Boolean(requestedCat && requestedCat !== 'auto');
+  const rawTargetId = Number(body.targetProductId);
+  const targetProductId =
+    Number.isInteger(rawTargetId) && rawTargetId > 0 ? rawTargetId : null;
+
+  const saved = upsertChromeExtractedProduct({
+    url,
+    platform,
+    categorySlug: requestedCat,
+    forceCategory,
+    targetProductId,
+    data: {
+      finalUrl,
+      title,
+      categoryHint: String(body.categoryHint || '').trim(),
+      price:
+        body.price !== null && body.price !== undefined && body.price !== ''
+          ? Number(body.price)
+          : null,
+      rating:
+        body.rating !== null && body.rating !== undefined && body.rating !== ''
+          ? Number(body.rating)
+          : null,
+      soldCount:
+        body.soldCount !== null && body.soldCount !== undefined && body.soldCount !== ''
+          ? Number(body.soldCount)
+          : null,
+      localImages,
+      images: rawImages,
+    },
+  });
+
+  if (saved.action === 'not_found') {
+    return res.status(404).json({ error: 'Selected target product was not found in SQLite.' });
+  }
+
+  res.status(saved.action === 'created' ? 201 : 200).json({
+    ok: true,
+    action: saved.action,
+    product: saved.product,
+    savedImageCount: localImages.length,
+  });
 });
 
 app.use('/api', createMarketingRouter({ requireAdmin, uploadsDir: UPLOADS_DIR }));
@@ -1639,4 +1846,15 @@ const server = app.listen(PORT, () => {
   cron.schedule('0 8 * * *', () => {
     checkAndRefreshExpiringTokens().catch((err) => console.error('[cron] checkAndRefreshExpiringTokens error:', err));
   });
+});
+
+server.on('error', (err) => {
+  if (err?.code === 'EADDRINUSE') {
+    console.error(
+      `\n[ERROR] Port ${PORT} is already in use by an older server process! Close the old terminal or run: taskkill /F /IM node.exe (or kill the PID on port ${PORT}) before running npm start.\n`
+    );
+    process.exit(1);
+  }
+  console.error('Server error:', err);
+  process.exit(1);
 });

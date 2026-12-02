@@ -106,14 +106,17 @@ function extractFromJsonLd($) {
         const offers = item.offers;
         if (offers) {
           const offerList = Array.isArray(offers) ? offers : [offers];
+          const offerPrices = [];
           for (const offer of offerList) {
             const p =
-              parsePriceNumber(offer?.price) ??
               parsePriceNumber(offer?.lowPrice) ??
-              parsePriceNumber(offer?.highPrice);
-            if (p !== null && results.price === null) {
-              results.price = p;
-            }
+              parsePriceNumber(offer?.price);
+            if (p !== null) offerPrices.push(p);
+          }
+          if (offerPrices.length > 0) {
+            const minOffer = Math.min(...offerPrices);
+            results.price =
+              results.price === null ? minOffer : Math.min(results.price, minOffer);
           }
         }
       }
@@ -245,6 +248,19 @@ export async function fetchProductMetadata(url) {
       $('meta[name="twitter:image"]').attr('content') ||
       null;
 
+    const domSalePrice =
+      parsePriceNumber($('.pdp-v2-product-price-content-salePrice-amount').first().text()) ??
+      parsePriceNumber($('.pdp-price_type_normal').not('.pdp-price_type_deleted').first().text()) ??
+      parsePriceNumber($('.pdp-price_color_orange').not('.pdp-price_type_deleted').first().text());
+
+    let scriptSalePrice = null;
+    const saleMatch =
+      html.match(/"salePrice"\s*:\s*\{\s*"value"\s*:\s*([\d.]+)/i) ||
+      html.match(/"pdt_price"\s*:\s*"?(?:RM|MYR)?\s*([\d,.]+)"?/i);
+    if (saleMatch) {
+      scriptSalePrice = parsePriceNumber(saleMatch[1]);
+    }
+
     const metaPrice =
       parsePriceNumber($('meta[property="product:price:amount"]').attr('content')) ??
       parsePriceNumber($('meta[property="og:price:amount"]').attr('content')) ??
@@ -260,7 +276,7 @@ export async function fetchProductMetadata(url) {
       textPrice = parsePriceNumber(rmMatch[1]);
     }
 
-    const price = jsonLd.price ?? metaPrice ?? textPrice ?? null;
+    const price = domSalePrice ?? scriptSalePrice ?? jsonLd.price ?? metaPrice ?? textPrice ?? null;
     const rating = jsonLd.rating ?? null;
     const title = (jsonLd.title || ogTitle || '').trim() || null;
     const image = (jsonLd.image || ogImage || '').trim() || null;

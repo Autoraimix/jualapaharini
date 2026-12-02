@@ -49,6 +49,7 @@ import { getStoredToken } from '../api';
 import { BUILTIN_PERSONAS } from './AdminPersonas';
 import { PostNowPreviewPanel, DraftReviewPanel } from './AdminThreadsPreview';
 import { AdminThreadsEngage } from './AdminThreadsEngage';
+import { AdminSahabahStory } from './AdminSahabahStory';
 import { ConfirmDialog, ResultDialog } from './ActionModals';
 
 const MYT_TZ = 'Asia/Kuala_Lumpur';
@@ -930,7 +931,8 @@ function ScheduledRow({ post, onCancel, onSave, onApprove, onImageChange, onStat
 }
 
 export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError }) {
-  const [tab, setTab] = useState('compose'); // compose | automate | engage | drafts | history | analytics
+  const [tab, setTab] = useState('compose'); // compose | sahabah | automate | engage | drafts | history | analytics
+  const [selectedSahabahDraft, setSelectedSahabahDraft] = useState(null);
 
   // Personas
   const [customPersonas, setCustomPersonas] = useState([]);
@@ -1618,6 +1620,7 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
           <div className="flex flex-wrap gap-1 rounded-full bg-[#FAF7F2] p-1">
             {[
               { id: 'compose', label: 'Compose', icon: Sparkles },
+              { id: 'sahabah', label: 'Sahabah Stories', icon: BookOpen },
               { id: 'automate', label: 'Automate Post', icon: Bot },
               { id: 'engage', label: 'Engage', icon: MessageCircle },
               { id: 'drafts', label: 'Drafts', icon: Save },
@@ -1642,6 +1645,17 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
           </div>
         </div>
       </section>
+
+      {tab === 'sahabah' && (
+        <AdminSahabahStory
+          personas={PERSONAS}
+          initialDraft={selectedSahabahDraft}
+          onClearInitialDraft={() => setSelectedSahabahDraft(null)}
+          onDraftsChanged={loadDrafts}
+          onStatusBanner={onStatusBanner}
+          onApiError={onApiError}
+        />
+      )}
 
       {/* ── COMPOSE ── */}
       {tab === 'compose' && (
@@ -2588,11 +2602,16 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
                   <button
                     type="button"
                     onClick={() => {
-                      setTopic(d.topic);
-                      setGeneratedPosts(d.posts);
-                      setSelectedPersonas(d.personas);
-                      setPostType(d.postType);
-                      setTab('compose');
+                      if (d.postType === 'thread' && Array.isArray(d.posts) && d.posts.length >= 6) {
+                        setSelectedSahabahDraft(d);
+                        setTab('sahabah');
+                      } else {
+                        setTopic(d.topic);
+                        setGeneratedPosts(d.posts);
+                        setSelectedPersonas(d.personas);
+                        setPostType(d.postType);
+                        setTab('compose');
+                      }
                     }}
                     className="rounded-xl bg-[#FAF7F2] px-3 py-1.5 text-xs font-bold"
                   >
@@ -2616,24 +2635,35 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
                         onConfirm: async () => {
                           setConfirmBusy(true);
                           try {
-                            const res = await apiFetch('/api/threads/publish', {
-                              method: 'POST',
-                              body: JSON.stringify({ ...d, draftId: d.id }),
-                            });
-                            const isOk = res.status === 'success';
+                            const useDrip =
+                              d.postType === 'thread' && Array.isArray(d.posts) && d.posts.length >= 3;
+                            const res = await apiFetch(
+                              useDrip ? '/api/threads/sahabah/publish-drip' : '/api/threads/publish',
+                              {
+                                method: 'POST',
+                                body: JSON.stringify({ ...d, draftId: d.id }),
+                              }
+                            );
+                            const isOk = useDrip ? Boolean(res.ok) : res.status === 'success';
+                            const msgText = useDrip
+                              ? `Drip publish started (${d.posts.length} posts, 15-45s random gap). Switch to Sahabah Stories tab to watch live progress.`
+                              : res.message;
                             onStatusBanner?.({
                               type: isOk ? 'success' : 'error',
-                              text: res.message,
+                              text: msgText,
                             });
                             setConfirmDialog(null);
                             await loadDrafts();
+                            if (useDrip) setTab('sahabah');
                             setResultModal({
                               status: isOk ? 'success' : 'error',
                               title: isOk
-                                ? 'Draft Published Successfully'
+                                ? useDrip
+                                  ? 'Drip Publishing Started'
+                                  : 'Draft Published Successfully'
                                 : 'Failed to Publish Draft',
                               message: isOk
-                                ? res.message || 'Your draft has been published to Threads.'
+                                ? msgText || 'Your draft has been published to Threads.'
                                 : res.errorMessage ||
                                   res.message ||
                                   'Threads could not publish this draft.',

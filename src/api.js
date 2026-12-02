@@ -205,10 +205,24 @@ export function clearChromeBulkSync() {
   });
 }
 
-export function extractOneViaChrome(payload) {
-  return apiRequest('/api/admin/chrome/extract-one', {
-    method: 'POST',
-    headers: adminHeaders(),
-    body: JSON.stringify(payload),
-  });
+export async function extractOneViaChrome(payload) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 50000);
+  try {
+    return await apiRequest('/api/admin/chrome/extract-one', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(
+        'Chrome Sync timed out while waiting for the storefront page. Check Real Chrome for login/CAPTCHA verification and retry.'
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
